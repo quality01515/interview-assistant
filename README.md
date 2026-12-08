@@ -66,6 +66,8 @@ First launch of the .exe takes ~10–20 s while it extracts to a temp dir; subse
 4. Click **Start interview**.
 5. Watch the live transcript on the left and the suggested answer on the right.
 
+Answers are written for human interviewers (recruiters, HR and hiring managers): warm and conversational, with short real stories for behavioral questions, and aimed at what the interviewer is screening for — the job description's key requirements, ownership, results, teamwork, motivation for this role. **Paste the job description** — the answers lean on it — and use **Interview notes and personal context** for the basics of this interview (company, product, interviewer, which round, what the recruiter said) plus salary, notice period, location and similar — the answers and the summary use all of it. Facts always come from your resume; nothing is invented. The rules live in `pipeline/answer_style.py`.
+
 ### During the interview
 
 | Button / Key | Effect |
@@ -76,6 +78,31 @@ First launch of the .exe takes ~10–20 s while it extracts to a temp dir; subse
 | **More technical** | Re-answer with concrete technical detail |
 | **Deeper (Opus)** | Re-answer with Claude Opus 4.7 (slower, richer) |
 | **Stop** | Stop listening and tear down audio |
+| **Ctrl + Shift + Q** | Screen mode ON — answers use the question **and** what's on your screen |
+| **Ctrl + Shift + A** | Screen mode off — voice-only answers, as before |
+
+### Screen mode
+
+For interviews where you share your screen and the interviewer asks about it ("what does line 30 do?", "how would you fix this bug?").
+
+- **Helper laptop — network:** press the keys on the **interview computer** (the Sender owns them, system-wide, Windows). The Sender's tray icon turns **orange** while screen mode is on; the tray menu has the same on/off switch. The assistant shows **Screen: ON** with when the screen last changed, and its **Turn on / Turn off** button switches the Sender remotely.
+- **Same laptop:** the assistant reads its own computer's screen; the keys work system-wide on Windows (on macOS, in the assistant window).
+- **Helper laptop (one mic):** not available — there is no connection to the interview computer.
+
+Speed: while it's on, the screen is checked about once a second and a picture (≤1568 px JPEG, ~100 KB) is sent only when it changed. Once it has been still for 1.5 s, the assistant has the AI **pre-read** it into the prompt cache (shown as "read ✓"), so the answer only has to read the new question — about as fast as a voice-only answer. Each pre-read costs roughly a cent with Claude. The assistant shows how long each answer took to start ("first words after 1.3 s"), and `qa_log.txt` records it per answer.
+
+Screen mode always starts **off**, nothing is captured while it's off, and while it's on everything visible on the chosen screen goes to your AI provider — close anything private first. The Sender's **Settings…** pick which monitor to read and let you change the two keys (if another program already uses one, the tray menu says so).
+
+### After the interview: verdict and summary
+
+Click **End interview**. The verdict (hireability score, strengths, concerns) shows first, as before; the **Summary** tab fills in 10-40 s later with:
+
+- overview — date, length, role, company and interviewer if they were mentioned
+- every question in order, what you answered, and a Strong / OK / Weak / Not answered note
+- topics covered, what you promised to follow up on, next steps they mentioned, questions you asked
+- what to improve before the next round, the verdict, and the **full transcript**
+
+It is saved automatically as a Markdown file in `~/.interview_assistant/summaries/` (`2026-12-08 14-30 Senior Backend Engineer.md`), even if you close the window before it finishes. Use **Open file**, **Copy summary** or **Open summaries folder**, and **Past interviews…** on the setup screen to reread earlier ones. The summary is one extra call to the deep model (a few cents); it runs alongside the verdict, so the verdict doesn't arrive any later.
 
 ## How it works
 

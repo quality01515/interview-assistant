@@ -149,11 +149,14 @@ class SetupView(QWidget):
         outer.addWidget(job_box)
 
         # ── personal context ──
-        personal_box = QGroupBox("Personal context (optional)")
+        personal_box = QGroupBox("Interview notes and personal context (optional)")
         personal_layout = QVBoxLayout(personal_box)
         personal_hint = QLabel(
-            "Things the resume doesn't say. The LLM uses this for questions about salary, "
-            "start date, hobbies, work-style preferences, etc."
+            "Anything the resume and job description don't say. Basics of this interview — "
+            "company, product, interviewer, which round, what the recruiter told you — and "
+            "about you: salary, start date, location, work style, hobbies. You can also tell it "
+            "how to answer (\"emphasise my AWS work\", \"don't mention the startup\"). The answers "
+            "treat these notes as the most important context, and the summary uses them too."
         )
         personal_hint.setObjectName("hint")
         personal_hint.setWordWrap(True)
@@ -161,22 +164,44 @@ class SetupView(QWidget):
         self.in_personal = QPlainTextEdit()
         self.in_personal.setPlaceholderText(
             "e.g.\n"
-            "- Salary expectations: $180-220k base\n"
-            "- Available to start: 2 weeks notice\n"
-            "- Work style: prefer async, focused blocks, hybrid OK\n"
-            "- Outside work: open-source ML projects, chess, hiking\n"
-            "- Anything else not in the resume the LLM should know"
+            "- Company: Acme — B2B payments platform, Series C, ~300 people\n"
+            "- Interviewer: Sarah Lee, HR manager (first-round screen, 30 min, Zoom)\n"
+            "- Recruiter said: team is building a new fraud-detection service\n"
+            "- Salary expectations: $180-220k base · Start: 2 weeks notice · Hybrid OK\n"
+            "- Emphasise: leading the payments migration; keep answers about the gap year short"
         )
-        self.in_personal.setMinimumHeight(110)
+        self.in_personal.setMinimumHeight(150)
+        # The notes are kept between interviews, so a new interview can start
+        # with the LAST company's details. Flag that, and double-check on Start
+        # if they haven't been touched since they were last used.
+        self._notes_last_used = cfg.personal_context.strip()
+        self.lbl_notes_kept = QLabel(
+            "These notes are from your last interview — update the company, interviewer and "
+            "round before you start."
+        )
+        self.lbl_notes_kept.setObjectName("hint")
+        self.lbl_notes_kept.setWordWrap(True)
+        self.lbl_notes_kept.setStyleSheet("color: #f9e2af;")
+        self.lbl_notes_kept.setVisible(False)
         if cfg.personal_context:
             self.in_personal.setPlainText(cfg.personal_context)
+        personal_layout.addWidget(self.lbl_notes_kept)
         personal_layout.addWidget(self.in_personal)
+        self.in_personal.textChanged.connect(self._refresh_notes_warning)
+        self._refresh_notes_warning()
         outer.addWidget(personal_box)
 
         # ── start (fixed at bottom, outside scroll area) ──
         btn_container = QWidget()
         btn_layout = QVBoxLayout(btn_container)
         btn_layout.setContentsMargins(20, 10, 20, 20)
+        past_row = QHBoxLayout()
+        past_row.addStretch(1)
+        self.btn_past = QPushButton("Past interviews…")
+        self.btn_past.setToolTip("Reopen the summaries saved at the end of earlier interviews")
+        self.btn_past.clicked.connect(self._past_interviews)
+        past_row.addWidget(self.btn_past)
+        btn_layout.addLayout(past_row)
         self.btn_start = QPushButton("Start interview")
         self.btn_start.setObjectName("primary")
         self.btn_start.setMinimumHeight(40)
@@ -215,6 +240,11 @@ class SetupView(QWidget):
             QMessageBox.warning(self, "Need a resume", "Load a resume before starting.")
             return
         personal = self.in_personal.toPlainText().strip()
+        if personal and personal == self._notes_last_used and not self._confirm_old_notes():
+            self.in_personal.setFocus()
+            return
+        self._notes_last_used = personal
+        self._refresh_notes_warning()
         # Persist so the setup screen restores this session's resume/role/
         # personal context next launch instead of starting blank.
         self.cfg.resume_text = resume
@@ -229,6 +259,25 @@ class SetupView(QWidget):
             self.in_jd.toPlainText().strip(),
             personal,
         )
+
+    def _refresh_notes_warning(self) -> None:
+        notes = self.in_personal.toPlainText().strip()
+        self.lbl_notes_kept.setVisible(bool(notes) and notes == self._notes_last_used)
+
+    def _confirm_old_notes(self) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Same interview notes as last time?")
+        box.setText("Your interview notes haven't changed since your last interview.")
+        box.setInformativeText(
+            "The answers rely on them. If this is a different company, interviewer or round, "
+            "update them first."
+        )
+        start = box.addButton("Start anyway", QMessageBox.ButtonRole.AcceptRole)
+        edit = box.addButton("Edit notes", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(edit)
+        box.exec()
+        return box.clickedButton() is start
 
     # ── provider switching ──────────────────────────────────────────────
     def _refresh_provider_label(self) -> None:
@@ -279,6 +328,10 @@ class SetupView(QWidget):
             else "default output loopback"
         )
         self.lbl_audio.setText(f"Same-laptop audio: {mic}  ·  interviewer: {loopback}")
+
+    def _past_interviews(self) -> None:
+        from ui.past_interviews_dialog import PastInterviewsDialog
+        PastInterviewsDialog(parent=self).exec()
 
     def _stt_settings(self) -> None:
         dlg = SttSettingsDialog(self.cfg)

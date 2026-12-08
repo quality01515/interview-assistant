@@ -28,6 +28,14 @@ from audio._pcm import PcmConverter
 
 _TAG_CANDIDATE = 0x01
 _TAG_INTERVIEWER = 0x02
+# Screen mode (see sender_app). Older assistants ignore unknown tags, and an
+# older sender simply never sends these, so both directions stay compatible.
+#   0x03 + 1 byte (0/1) : screen mode off/on. Sender → assistant on every
+#                         change and on connect; assistant → sender is a
+#                         request to switch (the assistant's toggle button).
+#   0x04 + JPEG bytes   : the current screen, sent only when it changed.
+_TAG_SCREEN_MODE = 0x03
+_TAG_SCREEN_FRAME = 0x04
 _FRAMES_PER_BUFFER = 1024
 _TARGET_RATE = 16000
 
@@ -47,6 +55,8 @@ class SenderStreamer:
         on_status(str)              — human-readable status line
         on_client_count(int)        — # of currently connected clients
         on_level(side, int 0..100)  — RMS level for "mic" or "loopback"
+        on_screen_request(bool)     — a connected assistant asked to turn
+                                      screen mode on/off
     """
 
     def __init__(
@@ -54,10 +64,21 @@ class SenderStreamer:
         on_status: Optional[Callable[[str], None]] = None,
         on_client_count: Optional[Callable[[int], None]] = None,
         on_level: Optional[Callable[[str, int], None]] = None,
+        on_screen_request: Optional[Callable[[bool], None]] = None,
     ):
         self.on_status = on_status or (lambda _msg: None)
         self.on_client_count = on_client_count or (lambda _n: None)
         self.on_level = on_level or (lambda _side, _lvl: None)
+        self.on_screen_request = on_screen_request or (lambda _on: None)
+
+        # Screen mode. Touched from the Qt thread (set_screen_mode/push_screen)
+        # and read by the asyncio thread, so guarded by a lock. Control
+        # messages are never dropped; for screenshots only the newest matters.
+        self._screen_lock = threading.Lock()
+        self._screen_on = False
+        self._last_screen: Optional[bytes] = None      # framed (tag + JPEG)
+        self._pending_ctrl: list[bytes] = []
+        self._pending_screen: Optional[bytes] = None
 
         self._running = False
         self._port: int = 8765
@@ -180,8 +201,40 @@ class SenderStreamer:
                 self._loop_thread.join(timeout=2.0)
         self._cap_threads = []
         self.audio_mode = "idle"
+        with self._screen_lock:
+            self._pending_ctrl.clear()
+            self._pending_screen = None
         self.on_client_count(0)
         self.on_status("Stopped.")
+
+    # ── screen mode ──────────────────────────────────────────────────────
+    def set_screen_mode(self, on: bool) -> None:
+        """Tell connected assistants that screen mode is on/off (any thread)."""
+        with self._screen_lock:
+            self._screen_on = bool(on)
+            self._pending_ctrl.append(bytes([_TAG_SCREEN_MODE, 1 if on else 0]))
+            if not on:
+                # Never let a screenshot taken before "off" go out after it.
+                self._last_screen = None
+                self._pending_screen = None
+
+    def push_screen(self, jpeg: bytes) -> None:
+        """Queue the newest screenshot for every connected assistant."""
+        frame = bytes([_TAG_SCREEN_FRAME]) + jpeg
+        with self._screen_lock:
+            if not self._screen_on:
+                return
+            self._last_screen = frame
+            self._pending_screen = frame
+
+    def _take_screen_messages(self) -> list[bytes]:
+        with self._screen_lock:
+            out = self._pending_ctrl
+            self._pending_ctrl = []
+            if self._pending_screen is not None:
+                out.append(self._pending_screen)
+                self._pending_screen = None
+        return out
 
     # ── async main ───────────────────────────────────────────────────────
     async def _async_main(self, ready: threading.Event) -> None:
@@ -194,9 +247,22 @@ class SenderStreamer:
             self.on_client_count(len(self._clients))
             self.on_status(f"Client connected ({ws.remote_address[0]}).")
             try:
-                # We only send — drop anything the client sends.
-                async for _ in ws:
-                    pass
+                # A newly connected assistant must learn the current screen
+                # mode (and get the current screen) without waiting for the
+                # next change. Each send() writes one whole frame, so this
+                # can't interleave with the broadcast loop's sends.
+                with self._screen_lock:
+                    hello = [bytes([_TAG_SCREEN_MODE, 1 if self._screen_on else 0])]
+                    if self._screen_on and self._last_screen is not None:
+                        hello.append(self._last_screen)
+                for msg in hello:
+                    await ws.send(msg)
+                # The only thing an assistant sends is a screen-mode request
+                # (its toggle button); everything else is ignored.
+                async for msg in ws:
+                    if (isinstance(msg, (bytes, bytearray)) and len(msg) == 2
+                            and msg[0] == _TAG_SCREEN_MODE):
+                        self.on_screen_request(bool(msg[1]))
             except Exception:
                 pass
             finally:
@@ -257,17 +323,22 @@ class SenderStreamer:
     async def _broadcast_loop(self) -> None:
         assert self._broadcast_queue is not None
         while not self._stop_evt.is_set():
+            # Short timeout: screen messages ride along with this loop, so it
+            # must come round promptly even if no audio frame is queued.
+            frames: list[bytes] = []
             try:
-                frame = await asyncio.wait_for(self._broadcast_queue.get(), timeout=0.5)
+                frames.append(await asyncio.wait_for(self._broadcast_queue.get(), timeout=0.1))
             except asyncio.TimeoutError:
-                continue
-            if not self._clients:
+                pass
+            frames.extend(self._take_screen_messages())
+            if not frames or not self._clients:
                 continue
             # Snapshot clients so failed sends don't mutate during iteration.
             dead = []
             for ws in list(self._clients):
                 try:
-                    await ws.send(frame)
+                    for frame in frames:
+                        await ws.send(frame)
                 except Exception:
                     dead.append(ws)
             for ws in dead:

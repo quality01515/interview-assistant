@@ -28,8 +28,8 @@ class Config:
 
     # ── Provider ──────────────────────────────────────────────────────────────
     provider: str = "anthropic"              # "anthropic" or "openai"
-    # Backstop cap on a single live answer. The SYSTEM_RULES prompt is what
-    # actually shapes answer length (kept short/plain); this just prevents a
+    # Backstop cap on a single live answer. The SYSTEM_RULES prompt
+    # (pipeline/answer_style.py) is what actually shapes answer length; this just prevents a
     # runaway. 768 leaves ample headroom for a "Deeper"/"More technical" answer
     # without letting the default answer sprawl.
     max_tokens: int = 768
@@ -79,6 +79,12 @@ class Config:
     # by the NetworkConnectDialog at startup and persisted for next launch.
     network_host: str = ""
     network_port: int = 8765
+
+    # ── Screen mode (same-laptop mode; in helper-network mode the Sender has
+    # its own copy of these in sender_config.json) ────────────────────────────
+    screen_index: int = 0                     # which monitor to read (0 = first)
+    screen_hotkey_on: str = "Ctrl+Shift+Q"    # system-wide, Windows only
+    screen_hotkey_off: str = "Ctrl+Shift+A"
 
     # ── VAD ───────────────────────────────────────────────────────────────────
     vad_silence_ms: int = 800                # silence to close a speech segment

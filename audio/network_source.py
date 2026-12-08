@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from audio.source import AudioChunk, AudioSource
 from config import Config
@@ -24,10 +24,16 @@ from config import Config
 
 _TAG_CANDIDATE = 0x01
 _TAG_INTERVIEWER = 0x02
+# Screen mode — see sender/sender_streamer.py for the format.
+_TAG_SCREEN_MODE = 0x03
+_TAG_SCREEN_FRAME = 0x04
 
 
 class NetworkAudioSource(AudioSource):
-    """Connects to `ws://host:port` and pushes received chunks into source.queue."""
+    """Connects to `ws://host:port` and pushes received chunks into source.queue.
+
+    Screen-mode messages from the sender are handed to `on_screen_mode(bool)`
+    and `on_screen_frame(jpeg, ts)` (called on the network thread)."""
 
     def __init__(self, cfg: Config, host: str, port: int):
         super().__init__()
@@ -37,6 +43,24 @@ class NetworkAudioSource(AudioSource):
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_evt = threading.Event()
+        self._ws = None
+        self.on_screen_mode: Callable[[bool], None] = lambda _on: None
+        self.on_screen_frame: Callable[[bytes, float], None] = lambda _jpeg, _ts: None
+        # Called when the connection drops: the sender can't be reading the
+        # screen for us while we're not connected.
+        self.on_disconnect: Callable[[], None] = lambda: None
+
+    def request_screen_mode(self, on: bool) -> bool:
+        """Ask the sender to turn screen mode on/off. False if not connected."""
+        ws, loop = self._ws, self._loop
+        if ws is None or loop is None:
+            return False
+        try:
+            asyncio.run_coroutine_threadsafe(
+                ws.send(bytes([_TAG_SCREEN_MODE, 1 if on else 0])), loop)
+            return True
+        except Exception:
+            return False
 
     def start(self) -> None:
         if self._running:
@@ -73,7 +97,12 @@ class NetworkAudioSource(AudioSource):
                 async with websockets.connect(
                     url, max_size=None, ping_interval=20, ping_timeout=15,
                 ) as ws:
-                    await self._pump(ws)
+                    self._ws = ws
+                    try:
+                        await self._pump(ws)
+                    finally:
+                        self._ws = None
+                        self.on_disconnect()
             except Exception:
                 if self._stop_evt.is_set():
                     return
@@ -90,6 +119,12 @@ class NetworkAudioSource(AudioSource):
             if not isinstance(msg, (bytes, bytearray)) or len(msg) < 2:
                 continue
             tag = msg[0]
+            if tag == _TAG_SCREEN_MODE:
+                self._safe(self.on_screen_mode, bool(msg[1]))
+                continue
+            if tag == _TAG_SCREEN_FRAME:
+                self._safe(self.on_screen_frame, bytes(msg[1:]), time.time())
+                continue
             pcm = bytes(msg[1:])
             if tag == _TAG_CANDIDATE:
                 speaker = "candidate"
@@ -103,3 +138,10 @@ class NetworkAudioSource(AudioSource):
                 )
             except Exception:
                 pass  # queue full — drop
+
+    @staticmethod
+    def _safe(fn, *args) -> None:
+        try:
+            fn(*args)
+        except Exception:
+            pass

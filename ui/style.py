@@ -44,7 +44,23 @@ QPushButton#danger {
 }
 QPushButton#danger:hover { background: #fab387; }
 
-QRadioButton { color: #cdd6f4; padding: 6px; }
+QRadioButton, QCheckBox { color: #cdd6f4; padding: 6px; spacing: 10px; }
+/* The platform default draws these dark-on-dark in this theme — draw them
+   explicitly: a light ring / box, filled blue when selected. */
+QRadioButton::indicator, QCheckBox::indicator {
+    width: 14px; height: 14px; border: 2px solid #a6adc8; background: #313244;
+}
+QRadioButton::indicator { border-radius: 9px; }
+QCheckBox::indicator { border-radius: 4px; }
+QRadioButton::indicator:hover, QCheckBox::indicator:hover { border-color: #89b4fa; }
+QRadioButton::indicator:checked {
+    border-color: #89b4fa;
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 #89b4fa, stop:0.55 #89b4fa, stop:0.6 #313244, stop:1 #313244);
+}
+QCheckBox::indicator:checked { border-color: #89b4fa; background: #89b4fa; }
+QRadioButton::indicator:disabled, QCheckBox::indicator:disabled { border-color: #585b70; }
+QRadioButton:disabled, QCheckBox:disabled { color: #6c7086; }
 QLabel { color: #cdd6f4; }
 QLabel#hint { color: #a6adc8; font-size: 11px; }
 QLabel#answer { font-size: 16px; }

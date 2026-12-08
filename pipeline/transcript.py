@@ -21,6 +21,11 @@ from pipeline.types import Turn
 class Transcript:
     def __init__(self, max_turns: int = 200):
         self._turns: Deque[Turn] = deque(maxlen=max_turns)
+        # Every finalized turn of the whole interview, never trimmed. The
+        # rolling window above drops the oldest turns after `max_turns`, which
+        # is fine for live answers but would cut the start of a long interview
+        # out of the end-of-interview summary and saved transcript.
+        self._history: list[Turn] = []
         self._lock = threading.Lock()
         # fn(turn: Turn, replaced_partial: bool)
         self._listeners: list[Callable[[Turn, bool], None]] = []
@@ -105,6 +110,7 @@ class Transcript:
                 replaced = True
             else:
                 self._turns.append(turn)
+            self._history.append(turn)
 
         for fn in list(self._listeners):
             try:
@@ -143,6 +149,12 @@ class Transcript:
         """Only committed turns — feed this to the LLM."""
         with self._lock:
             return [t for t in self._turns if t.is_final]
+
+    def full_history(self) -> list[Turn]:
+        """Every finalized turn since the interview started, oldest first —
+        for the end-of-interview verdict, summary and saved transcript."""
+        with self._lock:
+            return list(self._history)
 
     def last_interviewer_turn(self) -> Turn | None:
         with self._lock:

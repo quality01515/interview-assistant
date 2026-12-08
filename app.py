@@ -61,7 +61,10 @@ from llm_provider import make_client
 from pipeline.context_summary import ContextSummarizer
 from pipeline.echo_filter import is_echo
 from pipeline.interview_health import compute_health
+from pipeline.interview_summary import render_markdown, save_summary
+from pipeline import hotkeys
 from pipeline.question_detector import QuestionDetector
+from pipeline.screen_context import ScreenContext
 from pipeline.stt_backend import STTEvent
 from pipeline.stt_engines import make_stt_backend, effective_stt_engine
 from pipeline.transcript import Transcript
@@ -143,6 +146,14 @@ class App(QObject):
     status = Signal(str)
     health_update = Signal(int, str, str)   # score, label, note
     mic_level = Signal(int)                  # 0..100 mic input level
+    # Screen mode: (on, time of latest screenshot or 0, latest one pre-read,
+    # where it comes from: "network" | "local" | "unavailable")
+    screen_status = Signal(bool, float, bool, str)
+    # Seconds from starting an answer to its first words, and whether the
+    # screen was included — shown next to the screen indicator.
+    answer_timing = Signal(float, bool)
+    # Hotkey thread → main thread hop for local screen mode.
+    _screen_mode_req = Signal(bool)
 
     def __init__(self, mode: str, cfg: Config):
         super().__init__()
@@ -213,6 +224,29 @@ class App(QObject):
         self.transcript = Transcript()
         self.qdetect = QuestionDetector()
         self.llm = make_client(cfg)
+
+        # ── screen mode ───────────────────────────────────────────────────
+        # helper_network: the Sender on the interview computer reads its
+        #   screen (its Ctrl+Shift+Q / Ctrl+Shift+A) and streams pictures here.
+        # same: this computer IS the interview computer — read it locally.
+        # helper (one mic, acoustic): there's no connection to the interview
+        #   computer at all, so its screen can't be read.
+        if mode == MODE_HELPER_NETWORK:
+            self._screen_kind = "network"
+        elif mode == MODE_SAME:
+            self._screen_kind = "local"
+        else:
+            self._screen_kind = "unavailable"
+        self._screen_was_on = False
+        self.screen = ScreenContext(prewarm=self.llm.prewarm_screen,
+                                    on_change=self._emit_screen_status)
+        self._screen_grabber = None
+        self._hotkeys: Optional[hotkeys.GlobalHotkeys] = None
+        self._screen_mode_req.connect(self.set_screen_mode)
+        if mode == MODE_HELPER_NETWORK:
+            self.source.on_screen_mode = self.screen.set_enabled
+            self.source.on_screen_frame = self.screen.set_frame
+            self.source.on_disconnect = lambda: self.screen.set_enabled(False)
         # Running summary of turns older than the rolling window (see
         # pipeline/context_summary.py) — keeps answers consistent across a
         # long interview without resending the full transcript every time.
@@ -252,6 +286,9 @@ class App(QObject):
 
     # ── lifecycle ────────────────────────────────────────────────────────
     def start(self, resume: str, job_title: str, jd: str, personal_context: str = "") -> None:
+        # For the saved end-of-interview summary (date, length, role).
+        self.started_at = time.time()
+        self.job_title = job_title
         self.llm.set_context(resume, job_title, jd, personal_context)
         if effective_stt_engine(self.cfg) == "deepgram":
             self.status.emit("Connecting to Deepgram cloud — no local STT model needed.")
@@ -293,6 +330,8 @@ class App(QObject):
             raise
         self.segmenter.start()
         self.status.emit(f"Listening — mode: {self.mode}")
+        self._start_local_screen_mode()
+        self._emit_screen_status()
 
         # Session separator in the single Q&A log file, so consecutive
         # interviews are distinguishable.
@@ -321,6 +360,14 @@ class App(QObject):
         self._stop.set()
         self._answer_cancel.set()
         self._cancel_silence_timer()
+        try:
+            if self._screen_grabber is not None:
+                self._screen_grabber.stop()
+            if self._hotkeys is not None:
+                self._hotkeys.stop()      # free the keys for the next interview
+            self.screen.close()
+        except Exception:
+            pass
         try:
             self.segmenter.stop()
         except Exception:
@@ -420,6 +467,56 @@ class App(QObject):
         else:
             self._same_laptop_swap = not getattr(self, "_same_laptop_swap", False)
         self.status.emit("Labels swapped — future turns use the new mapping.")
+
+    # ── screen mode ──────────────────────────────────────────────────────
+    def _start_local_screen_mode(self) -> None:
+        """Same-laptop mode: this computer is the one being shared, so read its
+        screen here and own the system-wide keys here (Windows)."""
+        if self._screen_kind != "local":
+            return
+        from pipeline.screen_capture import ScreenGrabber
+        self._screen_grabber = ScreenGrabber(screen_index=self.cfg.screen_index)
+        self._screen_grabber.frame.connect(self.screen.set_frame)
+        self._screen_grabber.error.connect(self.status.emit)
+        if hotkeys.SUPPORTED:
+            self._hotkeys = hotkeys.GlobalHotkeys()
+            errors = self._hotkeys.start({
+                "on": (self.cfg.screen_hotkey_on, lambda: self._screen_mode_req.emit(True)),
+                "off": (self.cfg.screen_hotkey_off, lambda: self._screen_mode_req.emit(False)),
+            })
+            if errors:
+                self.status.emit("Screen-mode keys: " + "; ".join(errors.values()) +
+                                 " — use the Screen button instead.")
+
+    def set_screen_mode(self, on: bool) -> None:
+        """Turn screen mode on/off (main thread: UI button or hotkey)."""
+        on = bool(on)
+        if self._screen_kind == "network":
+            # The Sender owns the screen. It switches, then tells us back.
+            if not self.source.request_screen_mode(on):
+                self.status.emit("Not connected to the Sender — can't switch screen mode yet.")
+        elif self._screen_kind == "local":
+            self.screen.set_enabled(on)
+            if self._screen_grabber is not None:
+                if on:
+                    self._screen_grabber.start()
+                else:
+                    self._screen_grabber.stop()
+        else:
+            self.status.emit(
+                "Screen mode needs the Sender (helper laptop — network) or the "
+                "same-laptop mode; this mode has no access to the interview screen.")
+
+    def toggle_screen_mode(self) -> None:
+        self.set_screen_mode(not self.screen.enabled)
+
+    def _emit_screen_status(self) -> None:
+        on, frame_ts, ready = self.screen.status()
+        self.screen_status.emit(on, frame_ts, ready, self._screen_kind)
+        if on != self._screen_was_on:
+            self._screen_was_on = on
+            self.status.emit("Screen mode ON — answers now use your screen too."
+                             if on else "Screen mode off — answers use the voice only.")
 
     # ── audio → text path ────────────────────────────────────────────────
     def _on_speech_chunk(self, speaker: Optional[str], pcm: bytes, ts: float) -> None:
@@ -862,12 +959,23 @@ class App(QObject):
         # the summary) — not a fixed-size window. `summary` is empty unless the
         # marathon-length safety valve has fired.
         verbatim = self._summarizer.unfolded(turns)
+        # Screen mode: send the latest screenshot with the question. It's
+        # usually already pre-read into the AI's cache (pipeline/screen_context.py).
+        screen_jpeg = self.screen.current()
+        if screen_jpeg:
+            self.screen.note_read()
+        t0 = time.time()
+        first_words: Optional[float] = None
         try:
             for chunk in self.llm.stream_answer(
                 verbatim, deep=deep, style_hint=style_hint, summary=self._summarizer.summary,
+                screen_jpeg=screen_jpeg,
             ):
                 if cancel.is_set():
                     break
+                if first_words is None:
+                    first_words = time.time() - t0
+                    self.answer_timing.emit(first_words, bool(screen_jpeg))
                 self._answer_evt.emit(gen, False, chunk)
                 parts.append(chunk)
         except Exception as e:
@@ -877,9 +985,13 @@ class App(QObject):
             question = next(
                 (t.text for t in reversed(turns) if t.speaker == "interviewer"), ""
             )
-            self._log_qa(question, "".join(parts), cancelled=cancel.is_set())
+            timing = ""
+            if first_words is not None:
+                timing = f"first words after {first_words:.1f} s" + (
+                    ", with screen" if screen_jpeg else "")
+            self._log_qa(question, "".join(parts), cancelled=cancel.is_set(), note=timing)
 
-    def _log_qa(self, question: str, answer: str, *, cancelled: bool) -> None:
+    def _log_qa(self, question: str, answer: str, *, cancelled: bool, note: str = "") -> None:
         """
         Append one Q/A pair to the session-spanning log file
         (~/.interview_assistant/qa_log.txt). Best-effort — a full disk or
@@ -890,8 +1002,9 @@ class App(QObject):
             return
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         q = " ".join(question.split()) or "(manual trigger — no interviewer question)"
-        note = " [cut off — superseded by a newer answer]" if cancelled else ""
-        entry = f"[{stamp}]\nQ: {q}\nA{note}: {answer}\n\n"
+        cut = " [cut off — superseded by a newer answer]" if cancelled else ""
+        stamp_note = f" ({note})" if note else ""
+        entry = f"[{stamp}]{stamp_note}\nQ: {q}\nA{cut}: {answer}\n\n"
         try:
             with self._qa_log_lock:
                 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1002,6 +1115,8 @@ def main() -> int:
     win.interview_view.deep_request.connect(lambda: controller and controller.force_answer(deep=True))
     win.interview_view.swap_speakers.connect(lambda: controller and controller.swap_speakers())
     win.interview_view.stop_request.connect(lambda: controller and controller.stop())
+    win.interview_view.screen_toggle.connect(lambda: controller and controller.toggle_screen_mode())
+    win.interview_view.screen_set.connect(lambda on: controller and controller.set_screen_mode(on))
 
     def end_with_eval():
         nonlocal controller
@@ -1014,12 +1129,29 @@ def main() -> int:
             controller.source.stop()
         except Exception:
             pass
-        # Modal evaluation dialog; its worker thread calls the LLM with the
-        # snapshotted transcript.
-        ev_dlg = EvaluationDialog(
-            evaluator=lambda: controller.llm.evaluate_interview(
-                controller.transcript.snapshot_finalized()
+        # Modal verdict + summary dialog. Capture everything now: the workers
+        # may still be running (and save the file) after the dialog closes and
+        # the controller is gone. full_history() is the whole interview — the
+        # live transcript window only keeps the last 200 lines.
+        llm = controller.llm
+        turns = controller.transcript.full_history()
+        role = getattr(controller, "job_title", "") or cfg.job_title
+        started_at = getattr(controller, "started_at", time.time())
+        ended_at = time.time()
+
+        def saver(evaluation, summary):
+            if not turns:
+                return "", None
+            markdown = render_markdown(
+                started_at=started_at, ended_at=ended_at, role=role,
+                turns=turns, summary=summary, evaluation=evaluation,
             )
+            return markdown, save_summary(markdown, started_at=started_at, role=role)
+
+        ev_dlg = EvaluationDialog(
+            evaluator=lambda: llm.evaluate_interview(turns),
+            summarizer=(lambda: llm.summarize_interview(turns)) if turns else None,
+            saver=saver,
         )
         ev_dlg.exec()
         # Dialog closed → tear down the pipeline and return to the setup
@@ -1047,6 +1179,8 @@ def main() -> int:
         controller.status.connect(win.interview_view.set_status, Qt.ConnectionType.QueuedConnection)
         controller.health_update.connect(win.interview_view.set_health, Qt.ConnectionType.QueuedConnection)
         controller.mic_level.connect(win.interview_view.set_mic_level, Qt.ConnectionType.QueuedConnection)
+        controller.screen_status.connect(win.interview_view.set_screen_status, Qt.ConnectionType.QueuedConnection)
+        controller.answer_timing.connect(win.interview_view.set_answer_timing, Qt.ConnectionType.QueuedConnection)
 
         # Inject the LLM context BEFORE preloading so the preloader's warmup
         # step caches the right prefix (resume + role + personal_context).

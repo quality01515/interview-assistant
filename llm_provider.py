@@ -6,7 +6,7 @@ used by the app: set_context() once, then stream_answer() per question.
 """
 from __future__ import annotations
 
-from typing import Iterator, Protocol, Sequence, runtime_checkable
+from typing import Iterator, Optional, Protocol, Sequence, runtime_checkable
 
 from config import Config
 from pipeline.evaluation import InterviewEvaluation
@@ -28,6 +28,8 @@ class LLMClient(Protocol):
     ) -> None: ...
     def warmup(self) -> None: ...
     def evaluate_interview(self, turns: Sequence[Turn]) -> InterviewEvaluation: ...
+    # Detailed question-by-question summary for the saved interview file.
+    def summarize_interview(self, turns: Sequence[Turn]) -> "InterviewSummary": ...
     def summarize(self, prior_summary: str, new_turns: Sequence[Turn]) -> str: ...
     def stream_answer(
         self,
@@ -36,7 +38,11 @@ class LLMClient(Protocol):
         deep: bool = False,
         style_hint: str = "",
         summary: str = "",
+        screen_jpeg: Optional[bytes] = None,   # screen mode: the current screen
     ) -> Iterator[str]: ...
+    # Screen mode: read a settled screenshot into the provider's prompt cache
+    # so the next answer that includes it starts almost as fast as without.
+    def prewarm_screen(self, jpeg: bytes) -> None: ...
 
 
 def make_client(cfg: Config) -> LLMClient:

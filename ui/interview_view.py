@@ -1,7 +1,10 @@
 """Live interview view: collapsible transcript on the left, answer panel on the right."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal, Slot
+import sys
+import time
+
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
@@ -103,6 +106,8 @@ class InterviewView(QWidget):
     stop_request = Signal()                # legacy — direct stop without evaluation
     end_interview_request = Signal()       # NEW — runs evaluation, then stops
     swap_speakers = Signal()
+    screen_toggle = Signal()               # Screen button
+    screen_set = Signal(bool)              # Ctrl+Shift+Q / Ctrl+Shift+A in this window
 
     def __init__(self):
         super().__init__()
@@ -160,6 +165,31 @@ class InterviewView(QWidget):
         mic_row.addWidget(self.mic_label)
         right.addLayout(mic_row)
         self._apply_mic_color(0)
+
+        # Screen-mode indicator: is the assistant reading the shared screen?
+        screen_row = QHBoxLayout()
+        screen_row.addWidget(QLabel("Screen:"))
+        self.screen_pill = QLabel("OFF")
+        self.screen_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.screen_pill.setMinimumWidth(48)
+        screen_row.addWidget(self.screen_pill)
+        self.screen_detail = QLabel("")
+        self.screen_detail.setObjectName("hint")
+        screen_row.addWidget(self.screen_detail, stretch=1)
+        self.btn_screen = QPushButton("Turn on")
+        self.btn_screen.setToolTip("Turn screen mode on/off (Ctrl+Shift+Q / Ctrl+Shift+A)")
+        self.btn_screen.clicked.connect(self.screen_toggle.emit)
+        screen_row.addWidget(self.btn_screen)
+        right.addLayout(screen_row)
+        self.timing_label = QLabel("")
+        self.timing_label.setObjectName("hint")
+        right.addWidget(self.timing_label)
+        self._screen_state = (False, 0.0, False, "network")
+        # Ticks the "updated N s ago" text.
+        self._screen_timer = QTimer(self)
+        self._screen_timer.timeout.connect(self._render_screen_status)
+        self._screen_timer.start(1000)
+        self._render_screen_status()
 
         # health bar at the top
         health_row = QHBoxLayout()
@@ -247,6 +277,10 @@ class InterviewView(QWidget):
         QShortcut(QKeySequence("Ctrl+="), self, activated=lambda: self._bump_font(+1))
         QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self._bump_font(-1))
         QShortcut(QKeySequence("Ctrl+\\"), self, activated=self._toggle_transcript)
+        # Screen mode, when this window has focus (the system-wide versions
+        # live in the Sender, or in same-laptop mode on Windows in app.py).
+        QShortcut(QKeySequence("Ctrl+Shift+Q"), self, activated=lambda: self.screen_set.emit(True))
+        QShortcut(QKeySequence("Ctrl+Shift+A"), self, activated=lambda: self.screen_set.emit(False))
 
     # ── live updates from controller (main thread) ──────────────────────────
     @Slot(str, str, bool, bool)
@@ -303,6 +337,9 @@ class InterviewView(QWidget):
         self.answer.clear()
         self._answer_at_line_start = True
         self._rerender_transcript()
+        self._screen_state = (False, 0.0, False, self._screen_state[3])
+        self.timing_label.setText("")
+        self._render_screen_status()
 
     @Slot()
     def clear_answer(self):
@@ -396,6 +433,48 @@ class InterviewView(QWidget):
         else:
             self.mic_label.setText("loud")
         self._apply_mic_color(level)
+
+    # ── screen mode ──────────────────────────────────────────────────────────
+    @Slot(bool, float, bool, str)
+    def set_screen_status(self, on: bool, frame_ts: float, ready: bool, kind: str):
+        self._screen_state = (bool(on), float(frame_ts), bool(ready), kind)
+        self._render_screen_status()
+
+    @Slot(float, bool)
+    def set_answer_timing(self, seconds: float, with_screen: bool):
+        what = "with screen" if with_screen else "voice only"
+        self.timing_label.setText(f"Last answer: first words after {seconds:.1f} s ({what})")
+
+    def _render_screen_status(self) -> None:
+        on, frame_ts, ready, kind = self._screen_state
+        if kind == "network":
+            where = "on the interview computer"
+        else:
+            where = "anywhere" if sys.platform == "win32" else "in this window"
+        if kind == "unavailable":
+            pill, bg, fg = "N/A", "#45475a", "#a6adc8"
+            detail = "Screen mode needs the Sender or same-laptop mode."
+            self.btn_screen.setEnabled(False)
+        elif not on:
+            pill, bg, fg = "OFF", "#45475a", "#a6adc8"
+            detail = f"Voice only. Ctrl+Shift+Q {where} reads the screen too."
+            self.btn_screen.setEnabled(True)
+            self.btn_screen.setText("Turn on")
+        else:
+            pill, bg, fg = "ON", "#ff8c1a", "#1e1e2e"
+            if frame_ts <= 0:
+                detail = "Waiting for the first picture of the screen…"
+            else:
+                age = max(0, int(time.time() - frame_ts))
+                seen = "just now" if age < 2 else f"{age} s ago"
+                detail = f"Screen changed {seen} · " + ("read ✓" if ready else "reading…")
+            self.btn_screen.setEnabled(True)
+            self.btn_screen.setText("Turn off")
+        self.screen_pill.setText(pill)
+        self.screen_pill.setStyleSheet(
+            f"background: {bg}; color: {fg}; border-radius: 8px; "
+            f"padding: 1px 8px; font-weight: bold;")
+        self.screen_detail.setText(detail)
 
     # ── font controls ────────────────────────────────────────────────────────
     def set_font_size(self, size: int) -> None:

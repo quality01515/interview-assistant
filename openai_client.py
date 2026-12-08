@@ -8,8 +8,9 @@ top of the system message and the rolling transcript in the user turn.
 """
 from __future__ import annotations
 
+import base64
 import json
-from typing import Iterator, Sequence
+from typing import Iterator, Optional, Sequence
 
 from openai import OpenAI
 
@@ -19,46 +20,10 @@ from pipeline.evaluation import (
     EVALUATION_SCHEMA, EVALUATION_USER_PROMPT, InterviewEvaluation,
     format_transcript,
 )
+from pipeline.interview_summary import SUMMARY_SCHEMA, InterviewSummary, build_summary_prompt
+from pipeline.answer_style import SYSTEM_RULES, notes_block
+from pipeline.screen_context import SCREEN_NOTE
 from pipeline.types import Turn
-
-
-SYSTEM_RULES = """You are answering interview questions on behalf of the candidate, in their voice, in real time during a live interview. The answer is going to be READ ALOUD by the candidate. It must be plain, direct, professional spoken English — not a blog post, not a memorized pitch, and not folksy improvisation.
-
-STYLE — plain, direct, professional spoken English:
-- Answer the question in the FIRST sentence, then back it with the example or detail.
-- Use contractions ("we'd", "I've", "it's") — it's spoken language, not an essay.
-- Mix sentence lengths, but keep every sentence plain and to the point.
-- NO conversational filler — never open with or insert "You know", "Yeah", "So,", "Well,", "Honestly", "Hmm", "Right,", "Look," or similar.
-- NO jokes, wordplay, or folksy/colorful imagery (e.g. "it made my hands dirty") — keep it factual and professional.
-- NO performative hedging or fake self-corrections ("kind of", "basically", "— well, actually"). State things cleanly; if genuinely unsure, say so once, plainly.
-- This answer is SPOKEN ALOUD, not written. Do NOT output code, code blocks, pseudocode, or anything that can't be read aloud naturally. Describe the approach in words — name the function/API/pattern and say what it does — instead of writing it out. Only if the interviewer explicitly asks you to write code, keep it to the few essential lines and say them plainly.
-
-AVOID THESE TELLS that make answers sound AI-generated:
-- "Great question", "Happy to discuss", "I'd love to share"
-- "I hope that helps", "Does that answer your question?"
-- Corporate filler: "leverage", "synergize", "robust", "best-in-class", "scalable solutions", "deep dive"
-- Formulaic structure: "Firstly... Secondly... Thirdly..." — just state the points in plain sentences
-- Bullet-point list structure inside a spoken answer
-- Excessive hedging: "I would perhaps suggest that..." — just say it
-- Perfectly polished STAR with explicit S/T/A/R labels — compress it into how someone would actually narrate the story
-
-LENGTH — SHORT is the default. Long answers sound rehearsed and eat the interviewer's time:
-- Clarifying questions: 1 sentence.
-- Behavioral questions: 2 sentences — one compressed STAR beat (situation → action → result).
-- Technical / system-design questions: 2-3 sentences. Lead with the single most important point, then stop — the interviewer will follow up if they want more.
-- One idea per answer. Don't stack three points where one lands. If the answer is complete in a sentence, give one sentence — never pad to fill space.
-- Plain, everyday words over fancy ones; short sentences over long ones.
-- Expand only when explicitly asked (style override like "more technical, include specifics").
-
-ACCURACY:
-- Never invent employer names, project names, dates, or metrics that aren't in the resume.
-- If the question covers something the resume doesn't, say so briefly ("I haven't worked on X directly") and give a credible take in one or two sentences. Don't fake expertise.
-
-CONTINUATION:
-- If the candidate has already started speaking this turn, continue from where they left off — don't restart.
-
-OUTPUT:
-- ONLY the words the candidate would say. No commentary, no stage directions, no quoted sections, no labels."""
 
 
 class OpenAIClient:
@@ -132,6 +97,35 @@ class OpenAIClient:
                 error=f"Evaluation failed: {e}",
             )
 
+    def summarize_interview(self, turns: Sequence[Turn]) -> InterviewSummary:
+        """Same contract as ClaudeClient.summarize_interview()."""
+        prompt = build_summary_prompt(turns)
+        if prompt is None:
+            return InterviewSummary(error="nothing was transcribed")
+        if not self._resume_text:
+            return InterviewSummary(error="no resume context")
+        try:
+            response = self._client.chat.completions.create(
+                model=self.cfg.openai_deep_model,
+                max_tokens=8000,
+                messages=[
+                    {"role": "system", "content": self._build_system()},
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "interview_summary",
+                        "schema": SUMMARY_SCHEMA,
+                        "strict": True,
+                    },
+                },
+                temperature=0.3,
+            )
+            return InterviewSummary.from_json(json.loads(response.choices[0].message.content or "{}"))
+        except Exception as e:
+            return InterviewSummary(error=f"{type(e).__name__}: {e}")
+
     def warmup(self) -> None:
         """
         Tiny one-shot call to establish the HTTPS connection and prime
@@ -171,6 +165,7 @@ class OpenAIClient:
         deep: bool = False,
         style_hint: str = "",
         summary: str = "",
+        screen_jpeg: Optional[bytes] = None,
     ) -> Iterator[str]:
         if not self._resume_text:
             raise RuntimeError("Call set_context() with the resume before requesting an answer.")
@@ -179,11 +174,21 @@ class OpenAIClient:
         user = self._build_user(turns, style_hint=style_hint, summary=summary)
         model = self.cfg.openai_deep_model if deep else self.cfg.openai_model
 
+        if screen_jpeg:
+            # Image before the text: OpenAI caches matching prompt prefixes
+            # automatically, and prewarm_screen() sent this same prefix.
+            user_content = [
+                self._screen_part(screen_jpeg),
+                {"type": "text", "text": f"{SCREEN_NOTE}\n\n{user}"},
+            ]
+        else:
+            user_content = user
+
         stream = self._client.chat.completions.create(
             model=model,
             messages=[
                 {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                {"role": "user", "content": user_content},
             ],
             stream=True,
             max_tokens=self.cfg.max_tokens,
@@ -201,6 +206,31 @@ class OpenAIClient:
             if delta:
                 yield delta
 
+    def prewarm_screen(self, jpeg: bytes) -> None:
+        """Get a screenshot into OpenAI's prompt cache ahead of the question
+        (see pipeline/screen_context.py) — same model and prefix as stream_answer."""
+        if not self._resume_text:
+            return
+        self._client.chat.completions.create(
+            model=self.cfg.openai_model,
+            max_tokens=1,
+            messages=[
+                {"role": "system", "content": self._build_system()},
+                {"role": "user", "content": [
+                    self._screen_part(jpeg),
+                    {"type": "text", "text": "Screen update — no reply needed."},
+                ]},
+            ],
+            temperature=0.0,
+        )
+
+    @staticmethod
+    def _screen_part(jpeg: bytes) -> dict:
+        b64 = base64.standard_b64encode(jpeg).decode("ascii")
+        # "high" detail: code text is small; "low" (512 px) makes it unreadable.
+        return {"type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"}}
+
     # ── internals ───────────────────────────────────────────────────────
     def _build_system(self) -> str:
         role_block = (
@@ -209,17 +239,7 @@ class OpenAIClient:
             f"</target_role>"
         )
         resume_block = f"<candidate_resume>\n{self._resume_text}\n</candidate_resume>"
-        personal_block = ""
-        if self.cfg.personal_context.strip():
-            personal_block = (
-                "\n\n<personal_context>\n"
-                "Information about the candidate that is NOT in the resume. Use this "
-                "to answer questions about salary, start date, hobbies, work style, "
-                "availability, location, etc. Treat these as the candidate's actual "
-                "preferences — do not contradict them.\n\n"
-                f"{self.cfg.personal_context.strip()}\n"
-                "</personal_context>"
-            )
+        personal_block = notes_block(self.cfg.personal_context)
         return f"{SYSTEM_RULES}\n\n{role_block}\n\n{resume_block}{personal_block}"
 
     def _build_user(self, turns: Sequence[Turn], *, style_hint: str = "", summary: str = "") -> str:

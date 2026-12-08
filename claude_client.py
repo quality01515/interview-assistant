@@ -7,8 +7,9 @@ so we pay the ~1.25x write cost only on the first request of the session and
 """
 from __future__ import annotations
 
+import base64
 import json
-from typing import Iterator, Sequence
+from typing import Iterator, Optional, Sequence
 
 import anthropic
 
@@ -18,46 +19,10 @@ from pipeline.evaluation import (
     EVALUATION_SCHEMA, EVALUATION_USER_PROMPT, InterviewEvaluation,
     format_transcript,
 )
+from pipeline.interview_summary import SUMMARY_SCHEMA, InterviewSummary, build_summary_prompt
+from pipeline.answer_style import SYSTEM_RULES, notes_block
+from pipeline.screen_context import SCREEN_NOTE
 from pipeline.types import Turn
-
-
-SYSTEM_RULES = """You are answering interview questions on behalf of the candidate, in their voice, in real time during a live interview. The answer is going to be READ ALOUD by the candidate. It must be plain, direct, professional spoken English — not a blog post, not a memorized pitch, and not folksy improvisation.
-
-STYLE — plain, direct, professional spoken English:
-- Answer the question in the FIRST sentence, then back it with the example or detail.
-- Use contractions ("we'd", "I've", "it's") — it's spoken language, not an essay.
-- Mix sentence lengths, but keep every sentence plain and to the point.
-- NO conversational filler — never open with or insert "You know", "Yeah", "So,", "Well,", "Honestly", "Hmm", "Right,", "Look," or similar.
-- NO jokes, wordplay, or folksy/colorful imagery (e.g. "it made my hands dirty") — keep it factual and professional.
-- NO performative hedging or fake self-corrections ("kind of", "basically", "— well, actually"). State things cleanly; if genuinely unsure, say so once, plainly.
-- This answer is SPOKEN ALOUD, not written. Do NOT output code, code blocks, pseudocode, or anything that can't be read aloud naturally. Describe the approach in words — name the function/API/pattern and say what it does — instead of writing it out. Only if the interviewer explicitly asks you to write code, keep it to the few essential lines and say them plainly.
-
-AVOID THESE TELLS that make answers sound AI-generated:
-- "Great question", "Happy to discuss", "I'd love to share"
-- "I hope that helps", "Does that answer your question?"
-- Corporate filler: "leverage", "synergize", "robust", "best-in-class", "scalable solutions", "deep dive"
-- Formulaic structure: "Firstly... Secondly... Thirdly..." — just state the points in plain sentences
-- Bullet-point list structure inside a spoken answer
-- Excessive hedging: "I would perhaps suggest that..." — just say it
-- Perfectly polished STAR with explicit S/T/A/R labels — compress it into how someone would actually narrate the story
-
-LENGTH — SHORT is the default. Long answers sound rehearsed and eat the interviewer's time:
-- Clarifying questions: 1 sentence.
-- Behavioral questions: 2 sentences — one compressed STAR beat (situation → action → result).
-- Technical / system-design questions: 2-3 sentences. Lead with the single most important point, then stop — the interviewer will follow up if they want more.
-- One idea per answer. Don't stack three points where one lands. If the answer is complete in a sentence, give one sentence — never pad to fill space.
-- Plain, everyday words over fancy ones; short sentences over long ones.
-- Expand only when explicitly asked (style override like "more technical, include specifics").
-
-ACCURACY:
-- Never invent employer names, project names, dates, or metrics that aren't in the resume.
-- If the question covers something the resume doesn't, say so briefly ("I haven't worked on X directly") and give a credible take in one or two sentences. Don't fake expertise.
-
-CONTINUATION:
-- If the candidate has already started speaking this turn, continue from where they left off — don't restart.
-
-OUTPUT:
-- ONLY the words the candidate would say. No commentary, no stage directions, no quoted sections, no labels."""
 
 
 class ClaudeClient:
@@ -70,6 +35,9 @@ class ClaudeClient:
             )
         self._client = anthropic.Anthropic(api_key=cfg.anthropic_api_key)
         self._resume_text: str = ""
+        # max_tokens=0 is the official "just fill the cache" request; fall back
+        # to a 1-token reply if this account/model ever rejects it.
+        self._prewarm_max_tokens = 0
 
     # ── one-time per interview ───────────────────────────────────────────────
     def set_context(
@@ -159,6 +127,34 @@ class ClaudeClient:
                 error=f"Evaluation failed: {e}",
             )
 
+    # ── end-of-interview summary (see pipeline/interview_summary.py) ─────────
+    def summarize_interview(self, turns: Sequence[Turn]) -> InterviewSummary:
+        """Question-by-question summary for the candidate to reread. Same
+        resume/role system blocks as live answers (cached), deep model."""
+        prompt = build_summary_prompt(turns)
+        if prompt is None:
+            return InterviewSummary(error="nothing was transcribed")
+        if not self._resume_text:
+            return InterviewSummary(error="no resume context")
+        try:
+            response = self._client.messages.create(
+                model=self.cfg.deep_model,
+                max_tokens=8000,
+                system=self._build_system_blocks(),
+                messages=[{"role": "user", "content": prompt}],
+                output_config={
+                    "format": {"type": "json_schema", "schema": SUMMARY_SCHEMA},
+                    "effort": "medium",
+                },
+            )
+            text = next(
+                (b.text for b in response.content if getattr(b, "type", None) == "text"),
+                "",
+            )
+            return InterviewSummary.from_json(json.loads(text))
+        except Exception as e:
+            return InterviewSummary(error=f"{type(e).__name__}: {e}")
+
     # ── running context summary (see pipeline/context_summary.py) ─────────────
     def summarize(self, prior_summary: str, new_turns: Sequence[Turn]) -> str:
         """
@@ -188,6 +184,7 @@ class ClaudeClient:
         deep: bool = False,
         style_hint: str = "",
         summary: str = "",
+        screen_jpeg: Optional[bytes] = None,
     ) -> Iterator[str]:
         """
         Yield text chunks of the answer as Claude streams it.
@@ -199,6 +196,7 @@ class ClaudeClient:
         `style_hint` is appended to nudge length/tone, e.g. "shorter" or "more technical".
         `summary` is the running summary of everything older than `turns` — see
         pipeline/context_summary.py. Empty string if there's nothing to summarize yet.
+        `screen_jpeg` is the candidate's current screen (screen mode), or None.
         """
         if not self._resume_text:
             raise RuntimeError("Call set_context() with the resume before requesting an answer.")
@@ -207,15 +205,63 @@ class ClaudeClient:
         user_message = self._build_user_message(turns, style_hint=style_hint, summary=summary)
         model = self.cfg.deep_model if deep else self.cfg.model
 
+        if screen_jpeg:
+            # Image FIRST with a cache breakpoint on it: system + image is the
+            # exact prefix prewarm_screen() already sent, so it's read from
+            # the cache and only the text after it is new.
+            content = [
+                self._screen_block(screen_jpeg),
+                {"type": "text", "text": f"{SCREEN_NOTE}\n\n{user_message}"},
+            ]
+        else:
+            content = user_message
+
         with self._client.messages.stream(
             model=model,
             max_tokens=self.cfg.max_tokens,
             system=system,
-            messages=[{"role": "user", "content": user_message}],
+            messages=[{"role": "user", "content": content}],
             output_config={"effort": self.cfg.effort},
         ) as stream:
             for text in stream.text_stream:
                 yield text
+
+    def prewarm_screen(self, jpeg: bytes) -> None:
+        """
+        Read a screenshot into the prompt cache ahead of the question (see
+        pipeline/screen_context.py). Same model, system blocks, image block and
+        effort as stream_answer, so the answer's prefix matches exactly.
+        """
+        if not self._resume_text:
+            return
+        kwargs = dict(
+            model=self.cfg.model,
+            system=self._build_system_blocks(),
+            messages=[{"role": "user", "content": [
+                self._screen_block(jpeg),
+                {"type": "text", "text": "Screen update — no reply needed."},
+            ]}],
+            output_config={"effort": self.cfg.effort},
+        )
+        try:
+            self._client.messages.create(max_tokens=self._prewarm_max_tokens, **kwargs)
+        except anthropic.BadRequestError:
+            if self._prewarm_max_tokens != 0:
+                raise
+            self._prewarm_max_tokens = 1
+            self._client.messages.create(max_tokens=1, **kwargs)
+
+    @staticmethod
+    def _screen_block(jpeg: bytes) -> dict:
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": base64.standard_b64encode(jpeg).decode("ascii"),
+            },
+            "cache_control": {"type": "ephemeral"},
+        }
 
     # ── internals ────────────────────────────────────────────────────────────
     def _build_system_blocks(self) -> list[dict]:
@@ -227,17 +273,7 @@ class ClaudeClient:
             f"</target_role>"
         )
         resume_block = f"<candidate_resume>\n{self._resume_text}\n</candidate_resume>"
-        personal_block = ""
-        if self.cfg.personal_context.strip():
-            personal_block = (
-                f"\n\n<personal_context>\n"
-                f"Information about the candidate that is NOT in the resume. Use this "
-                f"to answer questions about salary, start date, hobbies, work style, "
-                f"availability, location, etc. Treat these as the candidate's actual "
-                f"preferences — do not contradict them.\n\n"
-                f"{self.cfg.personal_context.strip()}\n"
-                f"</personal_context>"
-            )
+        personal_block = notes_block(self.cfg.personal_context)
 
         return [
             {"type": "text", "text": SYSTEM_RULES},

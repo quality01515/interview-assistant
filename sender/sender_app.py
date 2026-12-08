@@ -12,10 +12,17 @@ tray menu is only needed to pause, change settings, or quit.
 
 Tray menu:
     ▸ Status line (port + client count)
+    ▸ Screen mode on / off     (also Ctrl+Shift+Q / Ctrl+Shift+A, system-wide)
     ▸ Stop / Start streaming   (pause without quitting)
     ▸ Settings...              (only dialog; opens on demand, streaming resumes on Save)
     ▸ Show local IP addresses
     ▸ Quit
+
+Screen mode: while it's on, the screen is captured about once a second and
+each changed picture is sent to the assistant, which then answers using the
+interviewer's question AND what's on screen ("what does line 30 do?"). The
+tray icon turns orange while it's on. It is always OFF when the Sender starts,
+and nothing is captured while it's off.
 
 No transcription, no LLM, no resume. The receiver does the heavy lifting.
 """
@@ -33,7 +40,7 @@ if sys.stderr is None:
     sys.stderr = io.StringIO()
 
 from PySide6.QtCore import Qt, QTimer, Signal, QObject, QSharedMemory
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QMenu, QMessageBox, QPushButton, QSystemTrayIcon, QVBoxLayout,
@@ -48,6 +55,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from audio.pyaudio_compat import tray_not_available_message
 from paths import icon_path
+from pipeline import hotkeys
+from pipeline.screen_capture import ScreenGrabber, list_screens
 from sender.sender_streamer import SenderStreamer
 from ui.style import STYLE
 
@@ -55,6 +64,30 @@ from ui.style import STYLE
 CONFIG_DIR = Path.home() / ".interview_assistant"
 SENDER_CONFIG_PATH = CONFIG_DIR / "sender_config.json"
 DEFAULT_PORT = 8765
+DEFAULT_HOTKEY_ON = "Ctrl+Shift+Q"
+DEFAULT_HOTKEY_OFF = "Ctrl+Shift+A"
+SCREEN_ON_COLOR = QColor(255, 140, 26)      # orange: "your screen is being read"
+
+
+def _tinted_icon(icon: QIcon, color: QColor) -> QIcon:
+    """Same icon, washed in `color` — clearly different at 16 px tray size."""
+    out = QIcon()
+    for size in (16, 20, 24, 32, 40, 48, 64):
+        pm = icon.pixmap(size, size)
+        if pm.isNull():
+            continue
+        tinted = QPixmap(pm.size())
+        tinted.setDevicePixelRatio(pm.devicePixelRatio())
+        tinted.fill(Qt.GlobalColor.transparent)
+        p = QPainter(tinted)
+        p.drawPixmap(0, 0, pm)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        wash = QColor(color)
+        wash.setAlpha(200)
+        p.fillRect(tinted.rect(), wash)
+        p.end()
+        out.addPixmap(tinted)
+    return out if not out.isNull() else icon
 
 
 def _load_sender_cfg() -> dict:
@@ -78,6 +111,7 @@ class _StreamerBridge(QObject):
     """Marshals streamer callbacks (worker threads) onto the Qt main thread."""
     status = Signal(str)
     client_count = Signal(int)
+    screen_mode = Signal(bool)     # from a hotkey or an assistant's request
 
 
 class SettingsDialog(QDialog):
@@ -139,7 +173,28 @@ class SettingsDialog(QDialog):
         form.addRow(QLabel("Mic (→ candidate):"), self.cmb_mic)
         form.addRow(QLabel("System audio (→ interviewer):"), self.cmb_loop)
         form.addRow(QLabel("Port:"), self.txt_port)
+
+        # Screen mode: which monitor to read, and the two system-wide keys.
+        self.cmb_screen = QComboBox()
+        for i, name in enumerate(list_screens()):
+            self.cmb_screen.addItem(name, i)
+        idx = self.cmb_screen.findData(current.get("screen_index", 0))
+        self.cmb_screen.setCurrentIndex(idx if idx >= 0 else 0)
+        self.txt_hotkey_on = QLineEdit(current.get("hotkey_on", DEFAULT_HOTKEY_ON))
+        self.txt_hotkey_off = QLineEdit(current.get("hotkey_off", DEFAULT_HOTKEY_OFF))
+        for w in (self.txt_hotkey_on, self.txt_hotkey_off):
+            w.setMaximumWidth(160)
+            w.setPlaceholderText("e.g. Ctrl+Shift+Q")
+        form.addRow(QLabel("Screen to read:"), self.cmb_screen)
+        form.addRow(QLabel("Screen mode ON key:"), self.txt_hotkey_on)
+        form.addRow(QLabel("Screen mode OFF key:"), self.txt_hotkey_off)
         outer.addLayout(form)
+        if not hotkeys.SUPPORTED:
+            note = QLabel("System-wide keys work on Windows only — on this computer, "
+                          "use the tray menu or the assistant's Screen button.")
+            note.setObjectName("hint")
+            note.setWordWrap(True)
+            outer.addWidget(note)
 
         # IP list — copy/paste handy
         ips = SenderStreamer.local_ips()
@@ -175,10 +230,25 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Invalid port",
                                 "Port must be a number between 1 and 65535.")
             return
+        key_on = hotkeys.normalize_hotkey(self.txt_hotkey_on.text())
+        key_off = hotkeys.normalize_hotkey(self.txt_hotkey_off.text())
+        if key_on is None or key_off is None:
+            QMessageBox.warning(
+                self, "Invalid key",
+                "Each screen-mode key needs Ctrl, Shift, Alt or Win plus one letter, "
+                "digit or F-key — for example Ctrl+Shift+Q.")
+            return
+        if key_on == key_off:
+            QMessageBox.warning(self, "Invalid key",
+                                "The ON and OFF keys must be different.")
+            return
         self.result_cfg = {
             "port": port,
             "mic_index": self.cmb_mic.currentData(),
             "loopback_index": self.cmb_loop.currentData(),
+            "screen_index": self.cmb_screen.currentData() or 0,
+            "hotkey_on": key_on,
+            "hotkey_off": key_off,
         }
         self.accept()
 
@@ -197,19 +267,35 @@ class SenderTrayApp(QObject):
         self.cfg.setdefault("port", DEFAULT_PORT)
         self.cfg.setdefault("mic_index", None)
         self.cfg.setdefault("loopback_index", None)
+        self.cfg.setdefault("screen_index", 0)
+        self.cfg.setdefault("hotkey_on", DEFAULT_HOTKEY_ON)
+        self.cfg.setdefault("hotkey_off", DEFAULT_HOTKEY_OFF)
 
         self._running = False
         self._client_count = 0
+        # Screen mode always starts OFF — nothing is captured until the user
+        # asks for it. Deliberately not persisted.
+        self._screen_on = False
+        self._hotkey_errors: dict[str, str] = {}
 
         # Streamer + thread bridge
         self.bridge = _StreamerBridge()
         self.bridge.status.connect(self._on_status, Qt.ConnectionType.QueuedConnection)
         self.bridge.client_count.connect(self._on_client_count, Qt.ConnectionType.QueuedConnection)
+        self.bridge.screen_mode.connect(self._set_screen_mode, Qt.ConnectionType.QueuedConnection)
         self.streamer = SenderStreamer(
             on_status=lambda m: self.bridge.status.emit(m),
             on_client_count=lambda n: self.bridge.client_count.emit(n),
             on_level=lambda _side, _lvl: None,  # tray app has no meters
+            on_screen_request=lambda on: self.bridge.screen_mode.emit(on),
         )
+
+        # Screen capture (main thread; only runs while screen mode is on AND
+        # we're streaming) + the system-wide on/off keys.
+        self.grabber = ScreenGrabber(screen_index=int(self.cfg.get("screen_index") or 0))
+        self.grabber.frame.connect(lambda jpeg, _ts: self.streamer.push_screen(jpeg))
+        self.grabber.error.connect(self._on_status)
+        self.hotkeys = hotkeys.GlobalHotkeys()
 
         # ── Tray icon ────────────────────────────────────────────────────
         self.tray = QSystemTrayIcon()
@@ -219,6 +305,8 @@ class SenderTrayApp(QObject):
         if icon.isNull():
             icon = self.qt_app.style().standardIcon(
                 self.qt_app.style().StandardPixmap.SP_MediaPlay)
+        self._icon_normal = icon
+        self._icon_screen = _tinted_icon(icon, SCREEN_ON_COLOR)
         self.tray.setIcon(icon)
         self.tray.setToolTip("AetherStack Sender — idle")
         self.tray.activated.connect(self._on_tray_activated)
@@ -244,6 +332,18 @@ class SenderTrayApp(QObject):
 
         self.menu.addSeparator()
 
+        self.action_screen = QAction("", self.menu)
+        self.action_screen.triggered.connect(lambda: self._set_screen_mode(not self._screen_on))
+        self.menu.addAction(self.action_screen)
+        # Shown only when a hotkey couldn't be registered (another program
+        # owns it) — otherwise the key would silently do nothing.
+        self.action_hotkey_warning = QAction("", self.menu)
+        self.action_hotkey_warning.setEnabled(False)
+        self.action_hotkey_warning.setVisible(False)
+        self.menu.addAction(self.action_hotkey_warning)
+
+        self.menu.addSeparator()
+
         self.action_toggle = QAction("Start streaming", self.menu)
         self.action_toggle.triggered.connect(self._toggle)
         self.menu.addAction(self.action_toggle)
@@ -264,15 +364,23 @@ class SenderTrayApp(QObject):
         self.tray.setContextMenu(self.menu)
         self.tray.show()
 
+        self._register_hotkeys()
+        self._refresh_screen_ui()
+
         # Hello bubble so the user can see where the icon lives. On Windows 11
         # new tray icons are hidden in the overflow flyout by default, so point
         # the user at the "show hidden icons" arrow — otherwise the app looks
         # like it never started.
-        self.tray.showMessage(
-            "AetherStack Sender is running",
+        hello = (
             "Streaming starts automatically. The icon lives in the system "
             "tray — on Windows 11 click the ^ \"show hidden icons\" arrow "
-            "near the clock, then right-click for Stop / Settings / Quit.",
+            "near the clock, then right-click for Stop / Settings / Quit."
+        )
+        if self._hotkey_errors:
+            hello += "\n\nScreen-mode keys: " + "; ".join(self._hotkey_errors.values()) + \
+                     " — change them in Settings."
+        self.tray.showMessage(
+            "AetherStack Sender is running", hello,
             QSystemTrayIcon.MessageIcon.Information,
             6000,
         )
@@ -286,6 +394,56 @@ class SenderTrayApp(QObject):
     def _autostart(self) -> None:
         if not self._running:
             self._start()
+
+    # ── Screen mode ──────────────────────────────────────────────────────
+    def _register_hotkeys(self) -> None:
+        if not hotkeys.SUPPORTED:
+            self._hotkey_errors = {}
+            self.action_hotkey_warning.setText("Keys work on Windows only — use the item above")
+            self.action_hotkey_warning.setVisible(True)
+            return
+        # The hotkey thread calls back on its own thread → hop to Qt via the bridge.
+        self._hotkey_errors = self.hotkeys.start({
+            "on": (self.cfg["hotkey_on"], lambda: self.bridge.screen_mode.emit(True)),
+            "off": (self.cfg["hotkey_off"], lambda: self.bridge.screen_mode.emit(False)),
+        })
+        if self._hotkey_errors:
+            self.action_hotkey_warning.setText(
+                "⚠ " + "; ".join(self._hotkey_errors.values()) + " — change it in Settings")
+        self.action_hotkey_warning.setVisible(bool(self._hotkey_errors))
+
+    def _set_screen_mode(self, on: bool) -> None:
+        on = bool(on)
+        if on == self._screen_on:
+            return
+        self._screen_on = on
+        # No tray balloon here on purpose: balloons show up in a shared
+        # screen. The icon colour and the assistant's indicator are the signal.
+        self.streamer.set_screen_mode(on)
+        if on and self._running:
+            self.grabber.start()
+        else:
+            self.grabber.stop()
+        self._refresh_screen_ui()
+
+    def _refresh_screen_ui(self) -> None:
+        on = self._screen_on
+        key_on, key_off = self.cfg["hotkey_on"], self.cfg["hotkey_off"]
+        if on:
+            self.action_screen.setText(f"Screen mode: ON — click or {key_off} to turn off")
+        else:
+            self.action_screen.setText(f"Screen mode: off — click or {key_on} to turn on")
+        self.tray.setIcon(self._icon_screen if on else self._icon_normal)
+        self._refresh_tooltip()
+
+    def _refresh_tooltip(self) -> None:
+        if self._running:
+            tip = f"AetherStack Sender — streaming on port {self.cfg['port']}"
+        else:
+            tip = "AetherStack Sender — idle"
+        if self._screen_on:
+            tip += " · SCREEN MODE ON"
+        self.tray.setToolTip(tip)
 
     # ── Tray interactions ────────────────────────────────────────────────
     def _on_tray_activated(self, reason) -> None:
@@ -317,7 +475,11 @@ class SenderTrayApp(QObject):
         self.action_toggle.setText("Stop streaming")
         self.action_settings.setEnabled(False)
         self._refresh_audio_mode()
-        self.tray.setToolTip(f"AetherStack Sender — streaming on port {self.cfg['port']}")
+        # Screen mode may have been switched on while streaming was paused.
+        self.streamer.set_screen_mode(self._screen_on)
+        if self._screen_on:
+            self.grabber.start()
+        self._refresh_tooltip()
         self.tray.showMessage(
             "AetherStack Sender",
             f"Streaming on port {self.cfg['port']}. "
@@ -327,12 +489,13 @@ class SenderTrayApp(QObject):
         )
 
     def _stop(self) -> None:
+        self.grabber.stop()
         self.streamer.stop()
         self._running = False
         self.action_toggle.setText("Start streaming")
         self.action_settings.setEnabled(True)
         self._refresh_audio_mode()
-        self.tray.setToolTip("AetherStack Sender — idle")
+        self._refresh_tooltip()
 
     def _refresh_audio_mode(self) -> None:
         mode = getattr(self.streamer, "audio_mode", "idle")
@@ -356,6 +519,15 @@ class SenderTrayApp(QObject):
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_cfg:
             self.cfg = dlg.result_cfg
             _save_sender_cfg(self.cfg)
+            self.grabber.screen_index = int(self.cfg.get("screen_index") or 0)
+            self._register_hotkeys()
+            self._refresh_screen_ui()
+            if self._hotkey_errors:
+                QMessageBox.warning(
+                    None, "AetherStack Sender",
+                    "Screen-mode keys: " + "; ".join(self._hotkey_errors.values()) +
+                    ".\n\nPick a different combination in Settings, or use the tray menu.",
+                )
             # Auto-stream philosophy: resume immediately with the new
             # devices/port instead of waiting for a manual Start.
             self._start()
@@ -371,6 +543,11 @@ class SenderTrayApp(QObject):
         )
 
     def _quit(self) -> None:
+        try:
+            self.grabber.stop()
+            self.hotkeys.stop()
+        except Exception:
+            pass
         try:
             if self._running:
                 self.streamer.stop()
