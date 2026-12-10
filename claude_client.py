@@ -2,8 +2,20 @@
 Claude client. Streams interview answers using the candidate's resume as cached context.
 
 The resume + role description live in the system prompt with cache_control set,
-so we pay the ~1.25x write cost only on the first request of the session and
-~0.1x on every subsequent answer.
+so we pay the ~1.25x write cost only on the first request of the session and a
+small fraction of the input price on every subsequent answer.
+
+Model notes (Claude Opus 5.5, the default):
+  - Thinking is always on; `output_config.effort` is the only control for how
+    much it thinks, and therefore for time-to-first-token. Live answers use
+    cfg.effort ("low"); the Deeper button uses cfg.deep_effort.
+  - Thinking tokens count toward `max_tokens` even though their text isn't
+    returned, so max_tokens must leave room for thinking plus the answer. The
+    answer's LENGTH is set by the system prompt, not by this cap.
+  - Safety classifiers can decline a request (HTTP 200, stop_reason
+    "refusal"). Every call opts into server-side fallbacks, so a false-positive
+    decline is retried on the model Anthropic recommends instead of leaving the
+    answer box empty.
 """
 from __future__ import annotations
 
@@ -23,6 +35,18 @@ from pipeline.interview_summary import SUMMARY_SCHEMA, InterviewSummary, build_s
 from pipeline.answer_style import SYSTEM_RULES, notes_block
 from pipeline.screen_context import SCREEN_NOTE
 from pipeline.types import Turn
+
+
+# Server-side refusal fallback: on a safety-classifier decline the API re-runs
+# the same request on a recommended model inside the same call.
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+_FALLBACK_KW = {"betas": [_FALLBACK_BETA], "fallbacks": "default"}
+
+
+def _first_text(content) -> str:
+    """Text of the first `text` block. Read by type — responses can start with
+    (empty) thinking blocks."""
+    return next((b.text for b in content if getattr(b, "type", None) == "text"), "")
 
 
 class ClaudeClient:
@@ -55,23 +79,24 @@ class ClaudeClient:
     # ── one-time warmup (populate prompt cache + establish HTTPS) ──────────
     def warmup(self) -> None:
         """
-        Make a tiny single-token call so:
+        Pre-warm with a `max_tokens=0` request so:
           - The HTTPS connection to api.anthropic.com is established
           - The cached system block (resume + role + personal_context) is
             written to Anthropic's 5-minute prompt cache
-        Subsequent live-interview answers then start streaming ~50 % faster.
-        Failures are swallowed — the first real answer will just pay the
-        cache-write cost itself instead.
+        The API runs prefill only and returns no output tokens. Effort must
+        match the live answers' effort, or the warmed cache entry won't be the
+        one real traffic reads. Failures are swallowed — the first real answer
+        will just pay the cache-write cost itself instead.
         """
         if not self._resume_text:
             return
         try:
             self._client.messages.create(
                 model=self.cfg.model,
-                max_tokens=8,
+                max_tokens=0,
                 system=self._build_system_blocks(),
-                messages=[{"role": "user", "content": "Ready?"}],
-                output_config={"effort": "low"},
+                messages=[{"role": "user", "content": "warmup"}],
+                output_config={"effort": self.cfg.effort},
             )
         except Exception:
             pass
@@ -80,8 +105,9 @@ class ClaudeClient:
     def evaluate_interview(self, turns: Sequence[Turn]) -> InterviewEvaluation:
         """
         Send the full transcript to Claude and ask for a structured hireability
-        verdict. Uses the deep model (Opus 4.7) for a more careful assessment.
-        Returns an InterviewEvaluation with .error set if the call fails.
+        verdict. Uses the deep model at high effort for a more careful
+        assessment. Returns an InterviewEvaluation with .error set if the call
+        fails.
         """
         if not self._resume_text:
             return InterviewEvaluation(
@@ -95,9 +121,11 @@ class ClaudeClient:
                 error="No transcript to evaluate.",
             )
         try:
-            response = self._client.messages.create(
+            # Non-streaming, so stay at ~16K: room for high-effort thinking plus
+            # the JSON, while keeping the request under the SDK's HTTP timeout.
+            response = self._client.beta.messages.create(
                 model=self.cfg.deep_model,
-                max_tokens=2048,
+                max_tokens=16000,
                 system=self._build_system_blocks(),
                 messages=[{
                     "role": "user",
@@ -107,12 +135,11 @@ class ClaudeClient:
                     "format": {"type": "json_schema", "schema": EVALUATION_SCHEMA},
                     "effort": "high",
                 },
+                **_FALLBACK_KW,
             )
-            text = next(
-                (b.text for b in response.content if getattr(b, "type", None) == "text"),
-                "",
-            )
-            data = json.loads(text)
+            if response.stop_reason == "refusal":
+                raise RuntimeError("the model declined to evaluate this transcript")
+            data = json.loads(_first_text(response.content))
             return InterviewEvaluation(
                 score=int(data.get("score", 0)),
                 verdict=str(data.get("verdict", "fail")),
@@ -137,21 +164,20 @@ class ClaudeClient:
         if not self._resume_text:
             return InterviewSummary(error="no resume context")
         try:
-            response = self._client.messages.create(
+            response = self._client.beta.messages.create(
                 model=self.cfg.deep_model,
-                max_tokens=8000,
+                max_tokens=16000,
                 system=self._build_system_blocks(),
                 messages=[{"role": "user", "content": prompt}],
                 output_config={
                     "format": {"type": "json_schema", "schema": SUMMARY_SCHEMA},
                     "effort": "medium",
                 },
+                **_FALLBACK_KW,
             )
-            text = next(
-                (b.text for b in response.content if getattr(b, "type", None) == "text"),
-                "",
-            )
-            return InterviewSummary.from_json(json.loads(text))
+            if response.stop_reason == "refusal":
+                raise RuntimeError("the model declined to summarize this interview")
+            return InterviewSummary.from_json(json.loads(_first_text(response.content)))
         except Exception as e:
             return InterviewSummary(error=f"{type(e).__name__}: {e}")
 
@@ -160,21 +186,20 @@ class ClaudeClient:
         """
         Fold `new_turns` (aged out of the rolling transcript window) into a
         compact running summary, so later answers stay consistent with the
-        whole interview without resending it verbatim every time. Cheap
-        model, low effort, small max_tokens — called off the live-answer
-        path, never blocks a `stream_answer()` call.
+        whole interview without resending it verbatim every time. Low effort,
+        called off the live-answer path, never blocks a `stream_answer()` call.
+        max_tokens leaves room for thinking; the prompt caps the summary itself.
         """
-        response = self._client.messages.create(
+        response = self._client.beta.messages.create(
             model=self.cfg.model,
-            max_tokens=300,
+            max_tokens=4000,
             messages=[{"role": "user", "content": build_update_prompt(prior_summary, new_turns)}],
             output_config={"effort": "low"},
+            **_FALLBACK_KW,
         )
-        text = next(
-            (b.text for b in response.content if getattr(b, "type", None) == "text"),
-            "",
-        )
-        return text.strip()
+        if response.stop_reason == "refusal":
+            raise RuntimeError("the model declined to summarize")
+        return _first_text(response.content).strip()
 
     # ── per-question ─────────────────────────────────────────────────────────
     def stream_answer(
@@ -192,7 +217,8 @@ class ClaudeClient:
         `turns` is the rolling speaker-labelled transcript. The latest interviewer
         turn is the one being answered.
 
-        `deep=True` swaps to the deep-mode model (Opus 4.7 by default).
+        `deep=True` swaps to the deep-mode model and effort (cfg.deep_model /
+        cfg.deep_effort) for a richer answer.
         `style_hint` is appended to nudge length/tone, e.g. "shorter" or "more technical".
         `summary` is the running summary of everything older than `turns` — see
         pipeline/context_summary.py. Empty string if there's nothing to summarize yet.
@@ -204,6 +230,7 @@ class ClaudeClient:
         system = self._build_system_blocks()
         user_message = self._build_user_message(turns, style_hint=style_hint, summary=summary)
         model = self.cfg.deep_model if deep else self.cfg.model
+        effort = self.cfg.deep_effort if deep else self.cfg.effort
 
         if screen_jpeg:
             # Image FIRST with a cache breakpoint on it: system + image is the
@@ -216,15 +243,23 @@ class ClaudeClient:
         else:
             content = user_message
 
-        with self._client.messages.stream(
+        # text_stream yields only answer text; thinking blocks (empty under the
+        # default display) are skipped. A caller that stops iterating (a newer
+        # answer superseded this one) closes the generator, which exits the
+        # `with` and closes the HTTP stream.
+        with self._client.beta.messages.stream(
             model=model,
             max_tokens=self.cfg.max_tokens,
             system=system,
             messages=[{"role": "user", "content": content}],
-            output_config={"effort": self.cfg.effort},
+            output_config={"effort": effort},
+            **_FALLBACK_KW,
         ) as stream:
             for text in stream.text_stream:
                 yield text
+            if stream.get_final_message().stop_reason == "refusal":
+                # Only reached when the fallback model declined too.
+                raise RuntimeError("the model declined to answer this question")
 
     def prewarm_screen(self, jpeg: bytes) -> None:
         """
@@ -306,5 +341,7 @@ class ClaudeClient:
             f"Conversation so far:\n\n{transcript}\n\n"
             "Answer the LAST interviewer turn above. If the candidate has already started "
             "speaking in response, continue from where they left off; otherwise produce "
-            f"the full answer.{hint}"
+            "the full answer. Use only facts from the resume, the notes and what the "
+            "CANDIDATE already said above, and stay consistent with those earlier answers; "
+            f"if a detail isn't there, keep it general instead of inventing it.{hint}"
         )

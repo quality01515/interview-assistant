@@ -19,7 +19,7 @@ from typing import Sequence
 from pipeline.types import Turn
 
 
-SUMMARY_MAX_WORDS = 250
+SUMMARY_MAX_WORDS = 450
 
 
 def _est_tokens(turns: Sequence[Turn]) -> int:
@@ -34,7 +34,10 @@ Existing summary so far:
 New exchanges to fold in (oldest first):
 {new_turns}
 
-Write the updated summary in at most {max_words} words. Preserve: topics/questions already covered, and any specific facts, numbers, names, or stories the candidate already committed to, so future answers don't contradict them. Plain prose, no bullet points, no preamble, no meta-commentary about the summary itself."""
+Write the updated summary in at most {max_words} words, in two parts.
+First, "Candidate has stated:" — every specific claim the CANDIDATE made, worded exactly as they said it: numbers, percentages, dates, durations, team sizes, employers, projects, tools, people's names, stories and their outcomes, opinions, salary/availability answers. Keep every claim from the existing summary unless the candidate corrected it. This list is what keeps later answers consistent, so never drop or round a claim.
+Second, "Covered so far:" — the questions and topics already discussed, briefly.
+Plain prose inside each part, no preamble, no meta-commentary about the summary itself."""
 
 
 def format_turns(turns: Sequence[Turn]) -> str:

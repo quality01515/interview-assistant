@@ -16,8 +16,10 @@ The mode picker appears on launch. Speaker detection is automatic in both modes 
 Pick **Anthropic Claude** or **OpenAI GPT** in the first-launch dialog. Both SDKs are bundled in the .exe; you only need the API key for whichever you choose. The provider preference and key are persisted to `%USERPROFILE%\.interview_assistant\config.json` so you only do this once.
 
 Defaults:
-- **Anthropic**: `claude-opus-4-7` (deep mode also Opus 4.7), effort `low` for low-latency live answers
-- **OpenAI**: `gpt-4o-mini` (fast), `gpt-4o` for the deep-mode hotkey
+- **Anthropic**: `claude-opus-5-5`, effort `low` for live answers; `medium` for the Deeper button, `high` for the verdict
+- **OpenAI**: `gpt-6.1-terra` (reasoning `none`, fastest) for live answers; `gpt-6.1-sol` for Deeper, the verdict and the summary
+
+Saved settings that still name an older default model (`claude-opus-4-7`, `gpt-4o-mini`, `gpt-4o`) are upgraded automatically on launch; a model you chose yourself is kept.
 
 Change models any time by editing the config file.
 
@@ -76,7 +78,7 @@ Answers are written for human interviewers (recruiters, HR and hiring managers):
 | **Regenerate** | Same as Ctrl+Space |
 | **Shorter** | Re-answer in 2 sentences max |
 | **More technical** | Re-answer with concrete technical detail |
-| **Deeper (Opus)** | Re-answer with Claude Opus 4.7 (slower, richer) |
+| **Deeper (Opus)** | Re-answer with the deep model at higher effort (slower, richer) |
 | **Stop** | Stop listening and tear down audio |
 | **Ctrl + Shift + Q** | Screen mode ON — answers use the question **and** what's on your screen |
 | **Ctrl + Shift + A** | Screen mode off — voice-only answers, as before |

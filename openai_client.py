@@ -5,6 +5,15 @@ using the candidate's resume as the system prompt.
 Uses the official `openai` SDK natively. OpenAI's automatic prompt caching
 kicks in for long system prompts (the resume), so we keep the resume at the
 top of the system message and the rolling transcript in the user turn.
+
+Model notes (GPT-6.1 Terra live / GPT-6.1 Sol deep, the defaults):
+  - Both are reasoning models. `reasoning_effort` controls how much they think
+    and therefore time-to-first-token: live answers use cfg.openai_effort
+    ("none" = no reasoning, fastest), the Deeper button cfg.openai_deep_effort.
+    Set an effort to "" to omit the parameter for a non-reasoning model.
+  - Reasoning tokens count toward `max_completion_tokens`; the answer's length
+    is shaped by the system prompt, not by that cap.
+  - No `temperature`: reasoning models reject custom sampling values.
 """
 from __future__ import annotations
 
@@ -24,6 +33,19 @@ from pipeline.interview_summary import SUMMARY_SCHEMA, InterviewSummary, build_s
 from pipeline.answer_style import SYSTEM_RULES, notes_block
 from pipeline.screen_context import SCREEN_NOTE
 from pipeline.types import Turn
+
+
+def _effort_kw(effort: str) -> dict:
+    """`reasoning_effort` kwarg, or nothing when effort is blank (for a
+    non-reasoning model, which would reject the parameter)."""
+    effort = (effort or "").strip()
+    return {"reasoning_effort": effort} if effort else {}
+
+
+def _deep_kw(cfg, level: str) -> dict:
+    """Effort for the verdict / summary on the deep model — `level` unless
+    reasoning is turned off for that model (blank deep effort)."""
+    return _effort_kw(level if cfg.openai_deep_effort.strip() else "")
 
 
 class OpenAIClient:
@@ -66,7 +88,8 @@ class OpenAIClient:
         try:
             response = self._client.chat.completions.create(
                 model=self.cfg.openai_deep_model,
-                max_tokens=2048,
+                max_completion_tokens=16000,
+                **_deep_kw(self.cfg, "high"),
                 messages=[
                     {"role": "system", "content": self._build_system()},
                     {"role": "user", "content": EVALUATION_USER_PROMPT.format(transcript=transcript)},
@@ -79,7 +102,6 @@ class OpenAIClient:
                         "strict": True,
                     },
                 },
-                temperature=0.3,
             )
             text = response.choices[0].message.content or "{}"
             data = json.loads(text)
@@ -107,7 +129,8 @@ class OpenAIClient:
         try:
             response = self._client.chat.completions.create(
                 model=self.cfg.openai_deep_model,
-                max_tokens=8000,
+                max_completion_tokens=16000,
+                **_deep_kw(self.cfg, "medium"),
                 messages=[
                     {"role": "system", "content": self._build_system()},
                     {"role": "user", "content": prompt},
@@ -120,7 +143,6 @@ class OpenAIClient:
                         "strict": True,
                     },
                 },
-                temperature=0.3,
             )
             return InterviewSummary.from_json(json.loads(response.choices[0].message.content or "{}"))
         except Exception as e:
@@ -130,19 +152,20 @@ class OpenAIClient:
         """
         Tiny one-shot call to establish the HTTPS connection and prime
         OpenAI's automatic prompt cache (which kicks in for prompts ≥1024
-        tokens). Subsequent answers start streaming ~30-50 % faster.
+        tokens). Same model + effort as live answers so the warmed prefix is
+        the one they reuse.
         """
         if not self._resume_text:
             return
         try:
             self._client.chat.completions.create(
                 model=self.cfg.openai_model,
-                max_tokens=8,
+                max_completion_tokens=16,
+                **_effort_kw(self.cfg.openai_effort),
                 messages=[
                     {"role": "system", "content": self._build_system()},
                     {"role": "user", "content": "Ready?"},
                 ],
-                temperature=0.0,
             )
         except Exception:
             pass
@@ -152,9 +175,9 @@ class OpenAIClient:
         """Same contract as ClaudeClient.summarize() — see there for why."""
         response = self._client.chat.completions.create(
             model=self.cfg.openai_model,
-            max_tokens=300,
+            max_completion_tokens=4000,
+            **_effort_kw(self.cfg.openai_effort),
             messages=[{"role": "user", "content": build_update_prompt(prior_summary, new_turns)}],
-            temperature=0.3,
         )
         return (response.choices[0].message.content or "").strip()
 
@@ -173,6 +196,7 @@ class OpenAIClient:
         system = self._build_system()
         user = self._build_user(turns, style_hint=style_hint, summary=summary)
         model = self.cfg.openai_deep_model if deep else self.cfg.openai_model
+        effort = self.cfg.openai_deep_effort if deep else self.cfg.openai_effort
 
         if screen_jpeg:
             # Image before the text: OpenAI caches matching prompt prefixes
@@ -191,12 +215,8 @@ class OpenAIClient:
                 {"role": "user", "content": user_content},
             ],
             stream=True,
-            max_tokens=self.cfg.max_tokens,
-            # 0.75 gives noticeably more natural phrasing variety than the
-            # earlier 0.4 (which produced the repeated "Great question / I'd
-            # love to share" patterns). Still well below 1.0 — doesn't risk
-            # rambling or off-topic answers.
-            temperature=0.75,
+            max_completion_tokens=self.cfg.max_tokens,
+            **_effort_kw(effort),
         )
         for event in stream:
             try:
@@ -213,7 +233,8 @@ class OpenAIClient:
             return
         self._client.chat.completions.create(
             model=self.cfg.openai_model,
-            max_tokens=1,
+            max_completion_tokens=16,
+            **_effort_kw(self.cfg.openai_effort),
             messages=[
                 {"role": "system", "content": self._build_system()},
                 {"role": "user", "content": [
@@ -221,7 +242,6 @@ class OpenAIClient:
                     {"type": "text", "text": "Screen update — no reply needed."},
                 ]},
             ],
-            temperature=0.0,
         )
 
     @staticmethod
@@ -263,5 +283,7 @@ class OpenAIClient:
             f"Conversation so far:\n\n{transcript}\n\n"
             "Answer the LAST interviewer turn above. If the candidate has already started "
             "speaking in response, continue from where they left off; otherwise produce "
-            f"the full answer.{hint}"
+            "the full answer. Use only facts from the resume, the notes and what the "
+            "CANDIDATE already said above, and stay consistent with those earlier answers; "
+            f"if a detail isn't there, keep it general instead of inventing it.{hint}"
         )
