@@ -67,6 +67,7 @@ from pipeline.question_detector import QuestionDetector
 from pipeline.screen_context import ScreenContext
 from pipeline.stt_backend import STTEvent
 from pipeline.stt_engines import make_stt_backend, effective_stt_engine
+from pipeline.keyterms import extract_keyterms
 from pipeline.transcript import Transcript
 from pipeline.vad import Segmenter
 from audio.pyaudio_compat import audio_watchdog_message
@@ -290,6 +291,14 @@ class App(QObject):
         self.started_at = time.time()
         self.job_title = job_title
         self.llm.set_context(resume, job_title, jd, personal_context)
+        # Bias live transcription toward the names and tech terms the candidate
+        # will say (notes first — they're the most specific). Before audio
+        # starts, because Deepgram reads them when a stream connects.
+        if hasattr(self.stt, "set_keyterms"):
+            try:
+                self.stt.set_keyterms(extract_keyterms(personal_context, job_title, jd, resume))
+            except Exception:
+                pass
         if effective_stt_engine(self.cfg) == "deepgram":
             self.status.emit("Connecting to Deepgram cloud — no local STT model needed.")
         else:

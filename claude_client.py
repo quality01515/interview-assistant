@@ -339,9 +339,11 @@ class ClaudeClient:
         return (
             f"{summary_block}"
             f"Conversation so far:\n\n{transcript}\n\n"
-            "Answer the LAST interviewer turn above. If the candidate has already started "
-            "speaking in response, continue from where they left off; otherwise produce "
-            "the full answer. Use only facts from the resume, the notes and what the "
+            "Answer what the interviewer has said since the candidate last spoke — every "
+            "question in it, in order (often that is just the last turn). If the candidate "
+            "has already started speaking in response, continue from where they left off; "
+            "otherwise produce the full answer. Don't repeat what the candidate already said "
+            "earlier. Use only facts from the resume, the notes and what the "
             "CANDIDATE already said above, and stay consistent with those earlier answers; "
             f"if a detail isn't there, keep it general instead of inventing it.{hint}"
         )

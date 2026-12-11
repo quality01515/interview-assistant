@@ -167,7 +167,9 @@ class SetupView(QWidget):
             "- Company: Acme — B2B payments platform, Series C, ~300 people\n"
             "- Interviewer: Sarah Lee, HR manager (first-round screen, 30 min, Zoom)\n"
             "- Recruiter said: team is building a new fraud-detection service\n"
+            "- Why this company: their real-time payments product; I've built similar systems\n"
             "- Salary expectations: $180-220k base · Start: 2 weeks notice · Hybrid OK\n"
+            "- Native language: Spanish · Hobbies: hiking, cooking, chess\n"
             "- Emphasise: leading the payments migration; keep answers about the gap year short"
         )
         self.in_personal.setMinimumHeight(150)
@@ -243,6 +245,9 @@ class SetupView(QWidget):
         if personal and personal == self._notes_last_used and not self._confirm_old_notes():
             self.in_personal.setFocus()
             return
+        if not self.in_jd.toPlainText().strip() and not self._confirm_no_jd():
+            self.in_jd.setFocus()
+            return
         self._notes_last_used = personal
         self._refresh_notes_warning()
         # Persist so the setup screen restores this session's resume/role/
@@ -276,6 +281,22 @@ class SetupView(QWidget):
         start = box.addButton("Start anyway", QMessageBox.ButtonRole.AcceptRole)
         edit = box.addButton("Edit notes", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(edit)
+        box.exec()
+        return box.clickedButton() is start
+
+    def _confirm_no_jd(self) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("No job description?")
+        box.setText("The job description is empty.")
+        box.setInformativeText(
+            "Without it, answers to \"why this company\" and \"why this role\" can't be specific, "
+            "and answers can't be matched to what they're hiring for. Paste it (or the main "
+            "points), or put the company details in your interview notes."
+        )
+        start = box.addButton("Start anyway", QMessageBox.ButtonRole.AcceptRole)
+        add = box.addButton("Add it", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(add)
         box.exec()
         return box.clickedButton() is start
 

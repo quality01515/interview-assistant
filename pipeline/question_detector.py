@@ -24,14 +24,17 @@ from pipeline.types import Turn
 # requires a sentence/clause boundary in front of the opener so we don't match
 # "what" mid-sentence in a long monologue.
 _QUESTION_OPENERS = re.compile(
-    r"(?:^|[.!?,;]\s+|\b(?:so|and|now|given that|with that)[,]?\s+)"
-    r"(tell me|walk me|describe|explain|"
+    r"(?:^|[.!?,;]\s+|\b(?:so|and|or|now|please|given that|with that)[,]?\s+)"
+    r"(tell (?:me|us)|walk (?:me|us)|talk (?:me |us )?(?:through|about)|describe|explain|"
+    r"share|introduce yourself|"
     r"how (?:do|did|would|have|has|can|could|are|is|were|might|about)|"
     r"why (?:do|did|would|are|is|were|might)|"
     r"what (?:do|did|would|are|is|was|were|happens|happened|makes|brings|drove|kind|sort|about|if)|"
     r"which (?:of|approach|do|would|did)|"
     r"can you|could you|would you|have you|are you|do you|did you|"
-    r"give (?:me )?an example|when (?:did|have|would)|where did|in what)\b",
+    r"what you|how you|why you|"
+    r"give (?:me |us )?an example|when (?:did|have|would)|where did|in what|"
+    r"in your (?:own |native |first )?(?:words|language))\b",
     re.IGNORECASE,
 )
 

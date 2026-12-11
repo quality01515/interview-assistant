@@ -27,8 +27,20 @@ import threading
 import time
 from typing import Callable, Optional
 
+import numpy as np
+
 from config import Config
 from pipeline.stt_backend import STTBackend, STTEvent
+
+
+# Stall watchdog. A WebSocket can stay "open" while Deepgram has stopped
+# answering (network blip, server-side hiccup) — audio keeps being sent and
+# nothing comes back, so that speaker silently vanishes from the transcript.
+# If we've sent this much clearly audible audio and heard nothing back for this
+# long, the stream is treated as dead and reopened.
+STALL_LOUD_AUDIO_SEC = 6.0      # seconds of audible audio sent since the last reply
+STALL_SILENCE_SEC = 12.0        # …with no message from Deepgram for this long
+_LOUD_RMS = 500                 # int16 RMS; speech is ~1000-8000, room noise < 300
 
 
 class _SpeakerStream:
@@ -43,8 +55,13 @@ class _SpeakerStream:
         on_event: Callable[[STTEvent], None],
         get_pcm_buffer: Callable[[Optional[str]], bytes],
         clear_pcm_buffer: Callable[[Optional[str]], None],
+        keyterms: Optional[list[str]] = None,
     ):
         self._client = client
+        self._keyterms = list(keyterms or [])
+        # Stall watchdog state (see STALL_* above).
+        self._last_msg_at: float = time.time()
+        self._loud_since_msg: float = 0.0
         self._speaker = speaker
         self._model = model
         self._endpointing_ms = endpointing_ms
@@ -77,7 +94,17 @@ class _SpeakerStream:
         self._ready.wait(timeout=timeout)
         return self._socket is not None
 
+    def is_stalled(self) -> bool:
+        """Lots of audible audio sent, nothing heard back for a while."""
+        return (
+            self._loud_since_msg >= STALL_LOUD_AUDIO_SEC
+            and time.time() - self._last_msg_at >= STALL_SILENCE_SEC
+        )
+
     def _on_message(self, msg) -> None:
+        # Any reply at all proves the connection is alive.
+        self._last_msg_at = time.time()
+        self._loud_since_msg = 0.0
         # msg type can be ListenV1Results / Metadata / UtteranceEnd / SpeechStarted
         try:
             from deepgram.listen.v1.types.listen_v1results import ListenV1Results
@@ -290,8 +317,14 @@ class _SpeakerStream:
                 # interviewer once (via the voice anchor) and reuses the
                 # mapping for the rest of the session.
                 diarize="true",
+                # Names and tech terms from the resume / notes / job ad, so
+                # "LiveKit" isn't transcribed as "LiveKey". Nova-3 only.
+                **({"keyterm": self._keyterms}
+                   if self._keyterms and str(self._model).startswith("nova-3") else {}),
             )
             with ctx as socket:
+                self._last_msg_at = time.time()
+                self._loud_since_msg = 0.0
                 self._socket = socket
                 socket.on(EventType.MESSAGE, self._on_message)
                 socket.on(EventType.ERROR, self._on_error)
@@ -310,6 +343,10 @@ class _SpeakerStream:
             return
         try:
             sock.send_media(pcm)
+            if len(pcm) >= 2:
+                samples = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16)
+                if samples.size and np.sqrt(np.mean(samples.astype(np.float32) ** 2)) > _LOUD_RMS:
+                    self._loud_since_msg += samples.size / 16000.0
         except Exception:
             # connection dropped — clear and let next feed reopen
             self._socket = None
@@ -352,6 +389,12 @@ class DeepgramBackend(STTBackend):
         # chunk. Back off per speaker, and tell the user (throttled) why.
         self._retry_after: dict[Optional[str], float] = {}
         self._last_error_note: float = 0.0
+        self._keyterms: list[str] = []
+
+    def set_keyterms(self, terms: list[str]) -> None:
+        """Words to listen for (names, tech terms). Used by streams opened
+        after this call — set it before audio starts."""
+        self._keyterms = list(terms or [])
 
     def start(self, on_event):
         self._on_event = on_event
@@ -369,10 +412,17 @@ class DeepgramBackend(STTBackend):
     def _get_stream(self, speaker: Optional[str]) -> Optional[_SpeakerStream]:
         if speaker in self._streams:
             s = self._streams[speaker]
-            if s._socket is not None:
+            if s._socket is not None and s.is_stalled():
+                # Open but not answering — close it off the audio thread and
+                # reconnect, so that speaker doesn't silently drop out.
+                self._streams.pop(speaker, None)
+                threading.Thread(target=s.close, daemon=True).start()
+                self._note_reconnect(speaker)
+            elif s._socket is not None:
                 return s
-            # dead — recreate
-            self._streams.pop(speaker, None)
+            else:
+                # dead — recreate
+                self._streams.pop(speaker, None)
         if self._stopped:
             return None
         if time.time() < self._retry_after.get(speaker, 0.0):
@@ -389,8 +439,19 @@ class DeepgramBackend(STTBackend):
                 on_event=self._on_event,
                 get_pcm_buffer=self._get_pcm,
                 clear_pcm_buffer=self._clear_pcm,
+                keyterms=self._keyterms,
             )
-            if not s.open():
+            opened = s.open()
+            if not opened and self._keyterms:
+                # Never lose transcription over the keyterm list: if the
+                # connection with it fails, try once without.
+                s = _SpeakerStream(
+                    self._client, speaker=speaker, model=self.cfg.deepgram_model,
+                    endpointing_ms=self.cfg.vad_silence_ms, on_event=self._on_event,
+                    get_pcm_buffer=self._get_pcm, clear_pcm_buffer=self._clear_pcm,
+                )
+                opened = s.open()
+            if not opened:
                 self._retry_after[speaker] = time.time() + 3.0
                 self._note_connect_failure(s._open_error)
                 return None
@@ -411,6 +472,19 @@ class DeepgramBackend(STTBackend):
                 text=f"[deepgram error] can't connect for live transcription — {detail}",
                 speaker="_status", ts_start=now, ts_end=now,
                 is_final=True, pcm=None,
+            ))
+        except Exception:
+            pass
+
+    def _note_reconnect(self, speaker: Optional[str]) -> None:
+        if self._on_event is None:
+            return
+        who = {"interviewer": "the interviewer's", "candidate": "your"}.get(str(speaker), "the")
+        now = time.time()
+        try:
+            self._on_event(STTEvent(
+                text=f"[deepgram] Live transcription of {who} audio stalled — reconnected.",
+                speaker="_status", ts_start=now, ts_end=now, is_final=True, pcm=None,
             ))
         except Exception:
             pass
